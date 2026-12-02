@@ -19,12 +19,14 @@ from runai_model_streamer.distributed_streamer.distributed_streamer import (
 )
 
 GROUP = object()
+AGREEMENT = object()
 MINE = 1 << 20
 
 
-def streamer(slot_size=MINE, sends_directly=True, group=GROUP):
+def streamer(slot_size=MINE, sends_directly=True, group=GROUP, agreement=None):
     s = _distributedStreamer.__new__(_distributedStreamer)
     s.distribution_group = group
+    s.agreement_group = agreement
     s.device = "cpu"
     s.original_group_rank = 0
     s.slot_shape = (slot_size, 2) if slot_size else None
@@ -107,6 +109,22 @@ class AGroupThatSplitBetweenThePathsIsCaughtToo(unittest.TestCase):
                           side_effect=lambda t, op=None, group=None: sent.append(int(t[0].item()))):
             streamer(slot_size=MINE, sends_directly=False).check_the_group_agreed()
         self.assertEqual(sent, [0])
+
+
+class ADeferredGroupAgreesOnGloo(unittest.TestCase):
+    """RUNAI_STREAMER_DEFERRED_GROUP=1 moves the check off the device group, not away."""
+
+    def test_a_peer_that_packed_larger_is_refused(self):
+        reduced = []
+
+        def fake(tensor, op=None, group=None):
+            reduced.append((group, tensor.device.type))
+            peers(4 * MINE)(tensor, op=op, group=group)
+
+        with patch.object(module.dist, "all_reduce", side_effect=fake):
+            with self.assertRaisesRegex(RuntimeError, "did not agree on the slot size"):
+                streamer(agreement=AGREEMENT).check_the_group_agreed()
+        self.assertEqual(reduced, [(AGREEMENT, "cpu")])
 
 
 class WithoutAGroupThereIsNothingToAgreeWith(unittest.TestCase):

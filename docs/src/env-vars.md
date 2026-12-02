@@ -621,6 +621,24 @@ String `0` or `1`
 
 `0`
 
+### RUNAI_STREAMER_DEFERRED_GROUP
+
+Starts the first storage read of a distributed load before NCCL sets up the communicator of the distribution group, so storage does not wait for NCCL to initialize.
+
+With `1`, the two values the ranks agree on before reading - the smallest free device memory and the ring slot size - are agreed on a `gloo` group in host memory instead of on the device group. The device group is still created at the same point and destroyed at the end of the load, but NCCL creates its communicator at the first collective on it, which is then the first broadcast, after the read has started.
+
+It applies to distributed streaming with an `nccl` or `xccl` backend, and only when every rank of the job sets it. The ranks agree on it once, when they first discover each other at the first distributed load of the job, so a later change takes effect only after the process group is initialized again. A job where some ranks do not set it, or where `torch.distributed.init_process_group` was given a `device_id` (which makes torch create the communicator as soon as a group is created), streams as if it were not set, and logs a warning.
+
+Unset, or any value other than `1`, leaves distributed streaming unchanged.
+
+#### Values accepted
+
+String `0` or `1`
+
+#### Default value
+
+`0`
+
 ### RUNAI_STREAMER_GCS_USE_GRPC
 
 Enables the gRPC transport for the GCS client, which utilizes direct connectivity for higher throughput and lower latency when running within Google Cloud.
