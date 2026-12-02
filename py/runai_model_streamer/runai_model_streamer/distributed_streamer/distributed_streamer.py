@@ -126,89 +126,59 @@ def is_global_distribution() -> bool:
     return int(os.environ.get("RUNAI_STREAMER_DIST_GLOBAL", "0")) == 1
 
 
-# Off unless the value is exactly "1". Any other spelling, including unset, is the stock path.
 DEFERRED_GROUP_ENV_VAR_NAME = "RUNAI_STREAMER_DEFERRED_GROUP"
 
 
-def deferred_group_enabled() -> bool:
-    """Agree the startup reductions on gloo, and build the device group after the first read.
-
-    The stock path builds the device process group and runs the free-memory and slot-size
-    reductions on it before any read is submitted. On NCCL that first collective also creates
-    the communicator, and that startup is what RUNAI_STREAMER_DEFERRED_GROUP=1 moves off the
-    critical path. Unset, empty, and every value other than "1" leave the stock path alone.
-
-    The variable is read on each rank. It is a collective decision: a rank that takes this path
-    while a peer stays on the stock path waits in a different collective, until the timeout.
-    """
-    return os.environ.get(DEFERRED_GROUP_ENV_VAR_NAME, "0") == "1"
+def deferred_group_requested() -> bool:
+    """Whether this rank sets the switch. The job defers only if every rank does (see
+    _settle_deferred_group)."""
+    return os.environ.get(DEFERRED_GROUP_ENV_VAR_NAME) == "1"
 
 
-def distribution_ranks(my_global_rank: int, groups_by_ranks: List[List[int]]) -> List[int]:
-    """Ranks of the distribution group this rank belongs to, in new_group order.
-
-    Index in the list is the rank dist.get_rank(group) reports once that group exists.
-    Global distribution is the whole job, in world order. Otherwise it is this node.
-    """
-    if is_global_distribution():
-        if not dist.is_initialized():
-            return [my_global_rank]
-        return list(range(dist.get_world_size()))
-    for ranks in groups_by_ranks:
-        if my_global_rank in ranks:
-            return list(ranks)
-    return [my_global_rank]
+def _default_group_binds_a_device() -> bool:
+    """init_process_group(device_id=...) makes new_group create the device communicator itself."""
+    return getattr(dist.group.WORLD, "bound_device_id", None) is not None
 
 
-def _slot_size_disagreement(smallest: int, largest: int) -> None:
-    """Raise when the ranks did not pack to one slot size. Shared by both agreement paths."""
-    if largest != smallest:
-        raise RuntimeError(
-            f"the ranks of this group did not agree on the slot size - {smallest} to {largest} "
-            f"bytes - so they would lay their ranges out differently. It is part of the "
-            f"contract between ranks, not a local choice: check that every rank was given the "
-            f"same {RUNAI_STREAMER_DEVICE_RING_MIN_TOTAL_GIB_ENV_VAR_NAME}, "
-            f"{RUNAI_STREAMER_DEVICE_RING_SLOTS_ENV_VAR_NAME}, "
-            f"{RUNAI_STREAMER_DEVICE_MEMORY_LIMIT_ENV_VAR_NAME} and "
-            f"{RUNAI_STREAMER_DEVICE_MEMORY_FRACTION_ENV_VAR_NAME}"
-        )
+def _discovery_entry() -> Any:
+    """This rank's contribution to discovery: its hostname, tagged only when it asks for the
+    deferred group, so a job that never sets the switch gathers what it always did."""
+    if not deferred_group_requested():
+        return socket.gethostname()
+    return (socket.gethostname(), _default_group_binds_a_device())
 
 
-def _world_rank() -> int:
-    return dist.get_rank() if dist.is_initialized() else 0
-
-
-def _rank_where() -> str:
-    """World rank, and the local rank when the launcher set one (one GPU per local rank)."""
-    local = os.environ.get("LOCAL_RANK")
-    if local is None:
-        return f"world rank {_world_rank()}"
-    return f"world rank {_world_rank()} local rank {local}"
-
-
-def _log_first_read(entered_at: Optional[float], submitted: bool, device: Optional[str]) -> None:
-    """INFO line: seconds from stream_files() entry to the first read submitted, on this rank.
-
-    Printed only when the deferred-group switch is on, so a stock run logs nothing new.
-    RUNAI_STREAMER_LOG_LEVEL=INFO and RUNAI_STREAMER_LOG_TO_STDERR=1 are what make it visible
-    under a host that does not configure this logger.
-    """
-    if not deferred_group_enabled() or entered_at is None:
-        return
-    elapsed = timer() - entered_at
-    where = _rank_where()
-    if submitted:
+def _settle_deferred_group(entries: List[Any]) -> Tuple[List[str], bool]:
+    """The hostnames, and whether the job defers: every rank asked, and none binds a device.
+    Said once for the job, by the lowest rank that asked."""
+    hostnames = [entry[0] if isinstance(entry, tuple) else entry for entry in entries]
+    asked = [rank for rank, entry in enumerate(entries) if isinstance(entry, tuple)]
+    binds = any(entries[rank][1] for rank in asked)
+    agreed = len(asked) == len(entries) and not binds
+    if not asked or dist.get_rank() != asked[0]:
+        return hostnames, agreed
+    if agreed:
         logger.info(
-            "[RunAI Streamer][Distributed] %s device %s: first read submitted %.4f s "
-            "after stream_files() entry",
-            where, device, elapsed,
-        )
+            "[RunAI Streamer][Distributed] %s=1: the startup reductions run on gloo, so the first "
+            "read starts before the device communicator is created", DEFERRED_GROUP_ENV_VAR_NAME)
+        return hostnames, agreed
+    if binds:
+        why = ("init_process_group was given a device_id, so new_group creates the device "
+               "communicator and there is nothing to defer")
     else:
-        logger.info(
-            "[RunAI Streamer][Distributed] %s device %s: no read submitted %.4f s "
-            "after stream_files() entry",
-            where, device, elapsed,
-        )
+        why = f"it is set on {len(asked)} of {len(entries)} ranks, and every rank must set it"
+    logger.warning("[RunAI Streamer][Distributed] Warning: %s=1 is ignored for this job: %s",
+                   DEFERRED_GROUP_ENV_VAR_NAME, why)
+    return hostnames, agreed
+
+
+def _agree_on_gloo(tensor: torch.Tensor, op: Any, group: Any) -> None:
+    """A startup reduction on the gloo agreement group, which fails like any discovery collective."""
+    try:
+        dist.all_reduce(tensor, op=op, group=group)
+    except BaseException:
+        _lose_distribution()
+        raise
 
 
 def aligned_device_buffer(bytesize: int, device: torch.device) -> torch.Tensor:
@@ -298,6 +268,8 @@ DEFAULT_BROADCAST_TIMEOUT = timedelta(seconds=600)
 # is reconciled by the vote in cached_or_created before any entry is reused.
 _topology_cache: Optional[Tuple[int, int, List[List[int]]]] = None
 _group_cache: Dict[Tuple, Any] = {}
+# Settled with the topology, by the same gather (see _settle_deferred_group).
+_deferred_group_agreed = False
 
 # The default process group the caches belong to. "The life of the process" above really means the
 # life of the JOB: a process that destroys the default group and initializes a new one may come back
@@ -314,7 +286,7 @@ def _caches_for_this_job() -> Any:
     groups are retired, not dropped, for the reason _retire gives. The returned token lets
     INSTANCE state - a discovered layout, a held distribution group - make the same staleness
     check, since an instance can outlive the job it was filled under just as the module can."""
-    global _cache_job, _topology_cache
+    global _cache_job, _topology_cache, _deferred_group_agreed
     current = dist.group.WORLD if dist.is_initialized() else None
     if current is _cache_job:
         return current
@@ -322,6 +294,7 @@ def _caches_for_this_job() -> Any:
         if key != ("retired",):
             _retire(_group_cache.pop(key))
     _topology_cache = None
+    _deferred_group_agreed = False
     _cache_job = current
     return current
 
@@ -492,36 +465,6 @@ def get_backend_for_device(device: str) -> Optional[str]:
     """The backend of the default process group that serves device, or None if no backend does."""
     return get_backends().get(str(device).split(":", 1)[0])
 
-
-def _default_world_group():
-    """The caller's default process group, or None when distributed is not up.
-
-    A function so a test can replace it. dist.group.WORLD is a property with no deleter,
-    and assigning it leaks into every later test in the process.
-    """
-    if not dist.is_initialized():
-        return None
-    return dist.group.WORLD
-
-
-def default_group_covers(ranks: List[int], backend: Optional[str], device: str) -> bool:
-    """Whether the caller's default process group is already this distribution group.
-
-    vLLM creates that group before the load. Reusing it skips a new device communicator,
-    which is both the slow startup and about 630 MiB of device memory. The rank list has
-    to be the whole world, in world order, and the default group's backend for this device
-    has to be the one the distribution group would have been created with. A borrowed group
-    is never destroyed and never retired.
-    """
-    if backend not in ("nccl", "xccl"):
-        return False
-    if _default_world_group() is None:
-        return False
-    if list(ranks) != list(range(dist.get_world_size())):
-        return False
-    return get_backend_for_device(str(device).split(":", 1)[0]) == backend
-
-
 class DistributedStreamer:
     def __init__(self) -> None:
         self.file_streamer = FileStreamer()
@@ -529,11 +472,6 @@ class DistributedStreamer:
         self.distributed_streamer = _distributedStreamer(self.file_streamer)
         self.is_distributed = False
         self._ring_info: Optional[Tuple[int, int, int, str]] = None
-        # Set for one load when the device group is built after the first read. Cleared at the
-        # start of every set_is_distributed, so a reused instance cannot carry it across loads.
-        self._defer_device_group = False
-        self._agreement_group = None
-        self._stream_device: Optional[str] = None
 
     def __enter__(self) -> DistributedStreamer:
         self.file_streamer.__enter__()
@@ -567,49 +505,36 @@ class DistributedStreamer:
             )
         return free
 
-    def _gloo_agreement_group(self):
-        """A cached gloo group over the same ranks as the distribution group.
+    def get_agreement_group(self) -> Any:
+        """A gloo group over the ranks of this rank's distribution group, kept for the job like every
+        gloo group.
 
-        Startup values (the min free memory, the slot size) are reduced here when the deferred
-        switch is on, so that reduction does not create a device communicator. Creating the
-        subgroups is a collective over the whole job, which is why every rank calls this, and
-        the group is cached: tearing a gloo group down is the hazard _group_cache exists to avoid.
-        The device group, when one is still wanted, is a different object built later.
-        """
+        Not voted on as in cached_or_created: nothing evicts it, so the ranks hit or miss together
+        without a collective across nodes - which a node retrying a failed load alone would wait on."""
         params = self.params
-        timeout = params.broadcast_timeout
         if is_global_distribution():
             rank_lists = [list(range(dist.get_world_size()))]
-            key = ("deferred-agree", "global", dist.get_world_size(), timeout)
         else:
-            rank_lists = [list(ranks) for ranks in params.groups_by_ranks]
-            key = (
-                "deferred-agree",
-                "local",
-                tuple(tuple(ranks) for ranks in rank_lists),
-                timeout,
-            )
-
-        def create():
-            built = []
+            rank_lists = params.groups_by_ranks
+        key = ("agreement", tuple(tuple(ranks) for ranks in rank_lists), params.broadcast_timeout)
+        _caches_for_this_job()
+        groups = _group_cache.get(key)
+        if groups is None:
+            groups = []
             try:
                 for ranks in rank_lists:
-                    built.append(dist.new_group(
-                        ranks=ranks, timeout=timeout, backend="gloo"))
+                    groups.append(dist.new_group(ranks=ranks, timeout=params.broadcast_timeout,
+                                                 backend="gloo"))
             except BaseException:
-                if built:
-                    _retire(built)
+                if groups:
+                    _retire(groups)
+                _lose_distribution()
                 raise
-            return built
-
-        created = _distributedStreamer.cached_or_created(key, create)
-        for ranks, group in zip(rank_lists, created):
+            _group_cache[key] = groups
+        for ranks, group in zip(rank_lists, groups):
             if params.my_global_rank in ranks:
                 return group
-        raise RuntimeError(
-            "this rank is not in the gloo agreement group "
-            f"(world rank {params.my_global_rank})"
-        )
+        raise RuntimeError(f"rank {params.my_global_rank} is in none of the groups {rank_lists}")
 
     def get_min_device_free_memory(self, device: str) -> int:
         """The smallest free memory among the ranks of the distribution group: every rank under
@@ -618,23 +543,8 @@ class DistributedStreamer:
         The group is created here, by every rank, before anyone decides. That is what lets a node fall
         back while another distributes: creating a group is the only collective that needs every rank
         of the job, and everything after it runs inside the group. Every rank must call this, whatever
-        its own free memory is.
-
-        With RUNAI_STREAMER_DEFERRED_GROUP=1 the reduction runs on the gloo agreement group instead,
-        and the device group is not created here. The rank set is the same one.
-        """
-        if deferred_group_enabled():
-            group = self._agreement_group
-            if group is None:
-                group = self._gloo_agreement_group()
-                self._agreement_group = group
-                self.distributed_streamer.agreement_group = group
-            # CPU memory. A gloo group cannot reduce a tensor that lives on the device, and a
-            # device tensor would be what first creates the NCCL communicator.
-            tensor_device = "cpu"
-        else:
-            group = self.distributed_streamer.create_group(self.params)
-            tensor_device = device
+        its own free memory is."""
+        group = self.distributed_streamer.create_group(self.params)
 
         # A RANK THAT CANNOT MEASURE STILL REDUCES, with -1. Raising here instead would leave its
         # peers in the all_reduce below until the group timeout, and they would wait for a reading
@@ -647,11 +557,11 @@ class DistributedStreamer:
                 device, error)
             mine = -1
 
-        # On the stock path this is the first collective on the device group, so it creates the
-        # NCCL communicator, and the reading above does not yet show that memory - about 634 MiB
-        # on a B200. The memory comes back when release_group destroys the device-backed group at
-        # the end of the stream, so it is the LOAD that carries it, not the server's KV cache.
-        # The deferred path never enters that collective: tensor_device is cpu and the group is gloo.
+        # On the device group this is the first collective, so it creates the NCCL communicator, and
+        # the reading above does not yet show that memory - about 634 MiB on a B200. Deferred, the
+        # first broadcast creates it, which the reading misses as well. The memory comes back when
+        # release_group destroys the device-backed group at the end of the stream, so it is the LOAD
+        # that carries it, not the server's KV cache.
         #
         # LEFT UNCORRECTED, and the headroom is in the two readers of this figure, not here. A rank
         # that sends its ring slots is bounded by device_ring_budget, which takes half of what this
@@ -659,14 +569,14 @@ class DistributedStreamer:
         # starts at two staging buffers - see dist_device_bytes_required - so it carries gibibytes
         # of slack against those megabytes. A warmup collective here would make the reading exact
         # and buy nothing either reader needs, while adding one more place for a group to stall.
-        free_memory = torch.tensor([mine], dtype=torch.int64, device=tensor_device)
-        dist.all_reduce(free_memory, op=dist.ReduceOp.MIN, group=group)
+        agreement = self.params.agreement_group
+        if agreement is None:
+            free_memory = torch.tensor([mine], dtype=torch.int64, device=device)
+            dist.all_reduce(free_memory, op=dist.ReduceOp.MIN, group=group)
+        else:
+            free_memory = torch.tensor([mine], dtype=torch.int64, device="cpu")
+            _agree_on_gloo(free_memory, dist.ReduceOp.MIN, agreement)
         smallest = int(free_memory.item())
-        if deferred_group_enabled():
-            logger.info(
-                "[RunAI Streamer][Distributed] %s: gloo agreed min free memory %s bytes",
-                _rank_where(), smallest,
-            )
 
         # TOGETHER, and not as a fallback. A device torch cannot read is a device the caller cannot
         # load on either, so there is nothing to fall back to - and every rank raises here, at the
@@ -684,11 +594,9 @@ class DistributedStreamer:
 
         # CLEARED FIRST, because this object is reused across loads. A figure measured before the
         # last model occupied the device would size a ring far too large, and nothing downstream
-        # can tell a stale reading from a fresh one. The deferral flag is the same kind of leftover.
+        # can tell a stale reading from a fresh one.
         self.params.min_device_free_memory = None
-        self._defer_device_group = False
-        self._agreement_group = None
-        self.distributed_streamer.agreement_group = None
+        self.params.agreement_group = None
 
         if not is_distributed:
             self.is_distributed = False
@@ -754,14 +662,10 @@ class DistributedStreamer:
         if self.is_distributed:
             self.params.distribution_backend = backend_name
 
-        # The device group is what the deferred switch moves. Built here, on gloo, over the same
-        # ranks, and only when this load would otherwise build an nccl or xccl group. A later
-        # per-node memory fallback sets is_distributed false and MUST keep the flag: that node
-        # still has to enter the device-group collective its peers post after their first read.
-        if (self.is_distributed and deferred_group_enabled()
-                and backend_name in ("nccl", "xccl")):
+        # Before any node decides anything, because creating the group needs every rank of the job.
+        if self.is_distributed and _deferred_group_agreed and backend_name in ("nccl", "xccl"):
             try:
-                group = self._gloo_agreement_group()
+                self.params.agreement_group = self.get_agreement_group()
             except Exception:
                 if not _distribution_is_lost():
                     raise
@@ -771,9 +675,6 @@ class DistributedStreamer:
                 self.distributed_streamer.release_group(poisoned=True)
                 self.is_distributed = False
                 return
-            self._defer_device_group = True
-            self._agreement_group = group
-            self.distributed_streamer.agreement_group = group
 
         # check if there is enough free memory on the device
         # Gated on whether torch can MEASURE this device, not on whether the streamer can read into
@@ -807,9 +708,6 @@ class DistributedStreamer:
                     "distribution group - fallback to non distributed streaming", exc_info=True)
                 self.distributed_streamer.release_group(poisoned=True)
                 self.is_distributed = False
-                # The peers that observed this cannot meet in a later new_group either
-                # (_lose_distribution). Do not ask them to build a device group afterwards.
-                self._defer_device_group = False
                 return
             # KEPT, not only compared. It is the one free-memory figure the group agrees on, and a
             # ring they all send from has to be sized from it rather than from each rank's own.
@@ -822,9 +720,6 @@ class DistributedStreamer:
                 # every rank of the JOB, while this decision is taken per node - so a node that
                 # released would ask for a new group alone on the next read, and block there until the
                 # timeout. __exit__ releases it, where every rank does so together.
-                #
-                # DEFERRED: the device group does not exist yet. _defer_device_group stays set so
-                # this rank still enters the collective the peers post after their first read.
 
     def stream_files(
             self,
@@ -839,24 +734,10 @@ class DistributedStreamer:
         """discover_ranks=False skips the discovery of the local ranks, a collective over all the ranks of the process
         group, for a read that runs without its peers. Distributed streaming discovers them regardless."""
 
-        # FIRST, before discovery and before any group. The deferred-group log reports the seconds
-        # from this line to the first read submitted.
-        self.distributed_streamer.stream_files_entered_at = timer()
-
         # Normalised HERE so no spelling of the host reaches a comparison against "cpu": those decide
         # whether a buffer is handed over and whether this host can broadcast, and None or
         # torch.device("cpu") silently answered no to both.
         device = host_or_device(device)
-        self._stream_device = device
-
-        if deferred_group_enabled():
-            # Proof the switch was read on this process, before any collective that could hang.
-            # What the load then did is the later lines: gloo agreement, the seconds to the
-            # first read, and whether the device group was reused, built, or not used.
-            logger.info(
-                "[RunAI Streamer][Distributed] %s device %s: %s=1 took effect",
-                _rank_where(), device, DEFERRED_GROUP_ENV_VAR_NAME,
-            )
 
         # Cleared before dispatch, so a call that builds no ring - or raises before it does - reports
         # nothing rather than whatever the previous call left behind.
@@ -880,24 +761,12 @@ class DistributedStreamer:
         # check if distributed streaming can be used
         self.set_is_distributed(is_distributed, device)
 
-        if deferred_group_enabled() and not self._defer_device_group:
-            logger.info(
-                "[RunAI Streamer][Distributed] %s: %s=1 is on; the device group is not deferred "
-                "on this load (distributed=%s, backend=%s)",
-                _rank_where(), DEFERRED_GROUP_ENV_VAR_NAME, self.is_distributed,
-                self.params.distribution_backend,
-            )
-
         # The group is created BEFORE dispatching, so a creation failure can still choose the plain
         # path. Creation needs every rank of the job; a peer that lost distribution never joins,
         # this rank times out here - once, before any stream state exists - and falls back for this
         # load too, instead of failing it. For the device path the group already exists
         # (get_min_device_free_memory created it) and this returns the held handle.
-        #
-        # NOT when the device group is deferred. It is built in _finish_deferred_device_group,
-        # after the read below has been submitted. Building it here would put the communicator
-        # back in front of the first read.
-        if self.is_distributed and not self._defer_device_group:
+        if self.is_distributed:
             try:
                 self.distributed_streamer.create_group(self.params)
             except Exception:
@@ -914,23 +783,32 @@ class DistributedStreamer:
             self.file_streamer.stream_files(
                 file_stream_requests, credentials, device, owned=owned, ring_buffers=ring_buffers
             )
-            _log_first_read(
-                self.distributed_streamer.stream_files_entered_at, True, device)
             built_ring = True
         else:
-            self.distributed_streamer.stream_files(file_stream_requests, credentials, device,
-                                                   self.params, owned=owned,
-                                                   ring_buffers=ring_buffers)
-            # A rank whose share of the partition is empty returns before building anything, leaving the
-            # iterator from the safetensors metadata read in place. Reporting THAT as the model ring is
-            # worse than reporting nothing: `1 x 8 Bytes` against the model's byte total reads exactly
-            # like a ring clamped to a single buffer, which is the failure this report exists to expose.
-            built_ring = self.distributed_streamer.reading_from_storage
-
-        # After the read is in flight, including on a rank that fell back to the plain path. Every
-        # rank that set the flag has to arrive here: the device-group collective is job-wide.
-        if self._defer_device_group:
-            self._finish_deferred_device_group()
+            try:
+                self.distributed_streamer.stream_files(file_stream_requests, credentials, device,
+                                                       self.params, owned=owned,
+                                                       ring_buffers=ring_buffers)
+            except Exception:
+                # What loses distribution in there - group creation, the gloo slot-size agreement -
+                # runs before the read is submitted, so the plain read is still open.
+                if self.params.agreement_group is None or not _distribution_is_lost():
+                    raise
+                logger.warning(
+                    "[RunAI Streamer][Distributed] Warning: could not create or agree on the "
+                    "distribution group - fallback to non distributed streaming", exc_info=True)
+                self.distributed_streamer.release_group(poisoned=True)
+                self.is_distributed = False
+                self.file_streamer.stream_files(
+                    file_stream_requests, credentials, device, owned=owned, ring_buffers=ring_buffers
+                )
+                built_ring = True
+            else:
+                # A rank whose share of the partition is empty returns before building anything, leaving the
+                # iterator from the safetensors metadata read in place. Reporting THAT as the model ring is
+                # worse than reporting nothing: `1 x 8 Bytes` against the model's byte total reads exactly
+                # like a ring clamped to a single buffer, which is the failure this report exists to expose.
+                built_ring = self.distributed_streamer.reading_from_storage
 
         requests_iterator = getattr(self.file_streamer, "requests_iterator", None)
         if built_ring and requests_iterator is not None:
@@ -942,92 +820,6 @@ class DistributedStreamer:
                 # very differently, and the line reporting them cannot tell them apart otherwise.
                 requests_iterator.slots.label,
             )
-
-    def _finish_deferred_device_group(self) -> None:
-        """Build or reuse the device group now that the first read has been submitted.
-
-        Every rank that set _defer_device_group reaches here, including a node that fell back
-        to plain streaming. Creating the subgroups is one collective over the whole job. A rank
-        that skipped it would leave the others in new_group until the timeout.
-
-        The vote before that is a MAX on the world-wide gloo discovery group, not on the
-        per-node agreement group. A node that fell back and a node that did not must make the
-        same decision: new_group is job-wide. If nobody is still distributing, the device group
-        is not built: nothing will broadcast on it, and building it would take the communicator
-        for a load that does not use it.
-
-        A failure here cannot fall back to plain streaming. The read is already submitted, and
-        a second stream_files on the same FileStreamer is refused while that read is live.
-        """
-        entered = self.distributed_streamer.stream_files_entered_at
-        if self._agreement_group is None:
-            raise RuntimeError(
-                "deferred device-group setup has no gloo agreement group on this rank"
-            )
-        # WORLD vote, not the per-node agreement group. A node that fell back and a node
-        # that did not must still agree on whether new_group runs: that collective is
-        # job-wide, and a per-node MAX would let the fallen node skip it.
-        discovery = _group_cache.get(("discovery",))
-        if discovery is None:
-            anyone = True
-            logger.warning(
-                "[RunAI Streamer][Distributed] %s: no gloo discovery group for the "
-                "deferred-group vote; building the device group so the ranks stay together",
-                _rank_where(),
-            )
-        else:
-            still = torch.tensor(
-                [1 if self.is_distributed else 0], dtype=torch.int64, device="cpu")
-            dist.all_reduce(still, op=dist.ReduceOp.MAX, group=discovery)
-            anyone = int(still.item()) != 0
-        if not anyone:
-            logger.info(
-                "[RunAI Streamer][Distributed] %s: no device group built; every rank fell "
-                "back to plain streaming (%.4f s after stream_files() entry)",
-                _rank_where(), timer() - entered,
-            )
-            self._defer_device_group = False
-            return
-
-        params = self.params
-        ranks = distribution_ranks(params.my_global_rank, params.groups_by_ranks)
-        inner = self.distributed_streamer
-        if default_group_covers(ranks, params.distribution_backend, self._stream_device or "cpu"):
-            # The caller's group. Not cached under our key, and not ours to destroy.
-            inner.distribution_group = _default_world_group()
-            inner.group_job = _caches_for_this_job()
-            inner.distribution_backend = params.distribution_backend
-            inner.group_is_cached = True
-            inner.group_is_borrowed = True
-            inner.my_global_rank = params.my_global_rank
-            inner.groups_by_ranks = params.groups_by_ranks
-            inner.broadcast_timeout = params.broadcast_timeout
-            inner.local_group_global_ranks = list(ranks)
-            logger.info(
-                "[RunAI Streamer][Distributed] %s: reused the default process group "
-                "(no new %s communicator) %.4f s after stream_files() entry",
-                _rank_where(), params.distribution_backend, timer() - entered,
-            )
-            self._defer_device_group = False
-            return
-
-        inner.group_is_borrowed = False
-        try:
-            inner.create_group(params)
-        except Exception:
-            logger.warning(
-                "[RunAI Streamer][Distributed] Warning: could not build the deferred "
-                "device group after the first read was submitted; plain streaming is no "
-                "longer available because that read is already in flight",
-                exc_info=True,
-            )
-            raise
-        logger.info(
-            "[RunAI Streamer][Distributed] %s: built the %s distribution group %.4f s "
-            "after stream_files() entry",
-            _rank_where(), params.distribution_backend, timer() - entered,
-        )
-        self._defer_device_group = False
 
     def ring_info(self) -> Optional[Tuple[int, int, int, str]]:
         """(rank, num_buffers, buffer_size, label) for the ring the last stream_files built, or
@@ -1082,6 +874,9 @@ class _distributedStreamerParams:
         # was needed. A ring every rank sends from is sized from THIS, not from what this rank
         # happens to have free.
         self.min_device_free_memory = None
+        # The gloo group the startup reductions run on when the job defers the device group; None
+        # on the stock path. Set per load by set_is_distributed.
+        self.agreement_group = None
  
     def get_group_size(self) -> int:
         if not dist.is_initialized():
@@ -1106,7 +901,7 @@ class _distributedStreamerParams:
         may never have allocated itself. The subgroup is KEPT, not destroyed - it costs a few
         sockets, and tearing a gloo group down is what _group_cache's comment warns about.
         """
-        global _topology_cache
+        global _topology_cache, _deferred_group_agreed
         if not dist.is_initialized():
             return 1, 0, [[0]]
 
@@ -1143,13 +938,14 @@ class _distributedStreamerParams:
             discovery_group = dist.new_group(ranks=list(range(world_size)),
                                              timeout=self.broadcast_timeout, backend="gloo")
             _group_cache[("discovery",)] = discovery_group
-            all_hostnames = [None] * world_size
-            dist.all_gather_object(all_hostnames, socket.gethostname(), group=discovery_group)
+            all_entries = [None] * world_size
+            dist.all_gather_object(all_entries, _discovery_entry(), group=discovery_group)
         except BaseException:
             # Discovery itself failed, possibly on this rank alone - the same asymmetry the vote
             # can suffer, with the same consequence: no later group creation can be agreed.
             _lose_distribution()
             raise
+        all_hostnames, deferred_group_agreed = _settle_deferred_group(all_entries)
 
         # 2. Create a list of rank lists, one for each unique host.
         # e.g., [[0,1,2,3,4,5,6,7], [8,9,10,11,12,13,14,15]]
@@ -1166,6 +962,7 @@ class _distributedStreamerParams:
                 break
 
         _topology_cache = (my_group_size, my_global_rank, groups_by_ranks)
+        _deferred_group_agreed = deferred_group_agreed
         return _topology_cache
 
     def set_params(
@@ -1238,12 +1035,10 @@ class _distributedStreamer:
         # in _group_cache (gloo) or is this stream's own, to destroy at release (device-backed).
         self.distribution_backend = None
         self.group_is_cached = True
-        # True when distribution_group is the caller's default group. release_group must not
-        # destroy it and must not retire it. Stock loads leave this false.
-        self.group_is_borrowed = False
-        # Gloo group the deferred path reduces startup values on. None on the stock path.
+        # The gloo group the slot size is agreed on instead of the device group, when deferred.
         self.agreement_group = None
-        self.stream_files_entered_at: Optional[float] = None
+        # A deferred device group nothing has streamed through, so it has no communicator yet.
+        self.group_is_idle = False
         self.reading_from_storage = False
         self.local_group_global_ranks = []
         self.is_error = False
@@ -1265,8 +1060,9 @@ class _distributedStreamer:
             # arrives here with exc_type None, yet the group's pairs are just as closed.
             poisoned = exc_type is not None or self.is_error
             try:
-                # Only attempt a barrier if there was no exception.
-                if not poisoned:
+                # Only attempt a barrier if there was no exception. On an idle group the barrier
+                # would create a communicator only to destroy it.
+                if not poisoned and not self.group_is_idle:
                     torch.distributed.barrier(group=self.distribution_group)
             except BaseException:
                 poisoned = True
@@ -1280,9 +1076,6 @@ class _distributedStreamer:
         current_job = _caches_for_this_job()
         if self.distribution_group and self.group_job is current_job:
             return self.distribution_group
-        # A group we are about to build is ours. A borrowed default group takes the early
-        # return above and keeps group_is_borrowed set.
-        self.group_is_borrowed = False
         # Either there is no group, or the held one belongs to a job that is gone - a reused
         # instance can outlive init_process_group. A dead CACHED handle is dropped, not retired:
         # the module cache held the reference, and _caches_for_this_job already retired it. An
@@ -1316,6 +1109,7 @@ class _distributedStreamer:
         else:
             group = self.create_local_distribution_group()
 
+        self.group_is_idle = self.agreement_group is not None
         logger.debug(f"[RunAI Streamer][Distributed] Created distribution group with size {dist.get_world_size(group=group)}")
         return group
 
@@ -1436,6 +1230,7 @@ class _distributedStreamer:
         self.groups_by_ranks = params.groups_by_ranks
         self.broadcast_timeout = params.broadcast_timeout
         self.distribution_backend = params.distribution_backend
+        self.agreement_group = params.agreement_group
         self.distribution_group = self.create_distribution_group()
         return self.distribution_group
 
@@ -1458,11 +1253,6 @@ class _distributedStreamer:
         group = self.distribution_group
         self.distribution_group = None
         if group is None:
-            return
-        if self.group_is_borrowed:
-            # The caller's default process group. Dropping our reference must not destroy it,
-            # and a failed stream must not retire it either: we do not own that communicator.
-            self.group_is_borrowed = False
             return
         if not self.group_is_cached:
             dist.destroy_process_group(group=group)
@@ -1512,32 +1302,14 @@ class _distributedStreamer:
         # the ranks sharing this host: the divisor for the node-total memory limit (see rank_memory_limit)
         self.num_processes_on_node = params.num_processes_on_node
 
-        # The deferred path already holds a gloo agreement group and must not build the device
-        # group yet: the read is submitted further down, and the device group is built after that
-        # by DistributedStreamer._finish_deferred_device_group. Rank and group size are the index
-        # and length of the same rank list new_group will use, so they match get_rank(group).
-        self._defer_device_group = (
-            deferred_group_enabled()
-            and params.distribution_backend in ("nccl", "xccl")
-            and getattr(self, "agreement_group", None) is not None
-        )
-        if self._defer_device_group:
-            self.my_global_rank = params.my_global_rank
-            self.groups_by_ranks = params.groups_by_ranks
-            self.broadcast_timeout = params.broadcast_timeout
-            self.distribution_backend = params.distribution_backend
-            ranks = distribution_ranks(params.my_global_rank, params.groups_by_ranks)
-            self.rank = ranks.index(params.my_global_rank)
-            self.group_size = len(ranks)
-            self.original_group_rank = dist.get_rank()
-        else:
-            # create distribution group for configuring timeout and possibly broadcast locally in each node
-            # The group must be created before partitioning the tensors, in case the group will be local
-            self.create_group(params)
-            self.group_size = dist.get_world_size(group=self.distribution_group)
+        # create distribution group for configuring timeout and possibly broadcast locally in each node 
+        # The group must be created before partitioning the tensors, in case the group will be local
+        self.create_group(params)
+        self.group_is_idle = False
+        self.group_size = dist.get_world_size(group=self.distribution_group)
 
-            # set rank in the new distribution group
-            self.set_rank()
+        # set rank in the new distribution group
+        self.set_rank()
 
         if self.original_group_rank == 0:
             logger.info(f"[RunAI Streamer][Distributed] Using distributed streaming between {self.group_size} processes")
@@ -1550,11 +1322,7 @@ class _distributedStreamer:
         #
         # The two things the discarded shares were needed for come back as plain numbers:
         # sizes_by_rank for the log, and total_chunks for the broadcast countdown.
-        my_span = partition_for_rank(
-            file_stream_requests,
-            dist.get_world_size(group=self.distribution_group),
-            self.rank,
-        )
+        my_span = partition_for_rank(file_stream_requests, self.group_size, self.rank)
 
         if self.rank == 0:
             log_partition_info(my_span.sizes_by_rank)
@@ -1589,11 +1357,7 @@ class _distributedStreamer:
         self.sends_directly = (
             device_support(self.device) is not None and self.slot_shape is not None
         )
-        if self._defer_device_group:
-            # Same contract as check_the_group_agreed, on gloo, before the device group exists.
-            self._check_the_group_agreed_on_gloo()
-        else:
-            self.check_the_group_agreed()
+        self.check_the_group_agreed()
 
         # A device that COULD be filled, with no shape the group can send from. Said once, by one
         # rank, because every rank reaches it from the same numbers - and said at all because the
@@ -1643,7 +1407,6 @@ class _distributedStreamer:
         if len(self.rank_file_chunks_list) == 0:
             self.reading_from_storage = False
             logger.debug(f"[RunAI Streamer][Distributed] Rank {self.original_group_rank}: No chunks to read from storage")
-            _log_first_read(getattr(self, "stream_files_entered_at", None), False, str(self.device))
             return
 
         # read files
@@ -1715,29 +1478,6 @@ class _distributedStreamer:
                 ring_buffers=ring_buffers,
             )
         self.reading_from_storage = True
-        _log_first_read(getattr(self, "stream_files_entered_at", None), True, str(self.device))
-
-    def _check_the_group_agreed_on_gloo(self) -> None:
-        """check_the_group_agreed, reduced on the gloo agreement group.
-
-        CPU tensors, so this does not create a device communicator. Every rank that is still
-        distributing on this node calls it. A node that fell back does not, and its agreement
-        group is its own, so the two nodes do not wait for each other here.
-        """
-        group = self.agreement_group
-        if group is None:
-            raise RuntimeError(
-                "slot-size agreement was asked for on gloo, and this rank has no agreement group"
-            )
-        size = self.slot_shape[0] if self.sends_directly else 0
-        both = torch.tensor([size, -size], dtype=torch.int64, device="cpu")
-        dist.all_reduce(both, op=dist.ReduceOp.MAX, group=group)
-        largest, smallest = int(both[0].item()), -int(both[1].item())
-        _slot_size_disagreement(smallest, largest)
-        logger.info(
-            "[RunAI Streamer][Distributed] %s: gloo agreed slot size %s bytes",
-            _rank_where(), size,
-        )
 
     def check_the_group_agreed(self) -> None:
         """Every rank packs to the same slot size, or they read each other at the wrong offsets.
@@ -1756,10 +1496,23 @@ class _distributedStreamer:
             return
 
         size = self.slot_shape[0] if self.sends_directly else 0
-        both = torch.tensor([size, -size], dtype=torch.int64, device=self.device)
-        dist.all_reduce(both, op=dist.ReduceOp.MAX, group=self.distribution_group)
+        if self.agreement_group is None:
+            both = torch.tensor([size, -size], dtype=torch.int64, device=self.device)
+            dist.all_reduce(both, op=dist.ReduceOp.MAX, group=self.distribution_group)
+        else:
+            both = torch.tensor([size, -size], dtype=torch.int64, device="cpu")
+            _agree_on_gloo(both, dist.ReduceOp.MAX, self.agreement_group)
         largest, smallest = int(both[0].item()), -int(both[1].item())
-        _slot_size_disagreement(smallest, largest)
+        if largest != smallest:
+            raise RuntimeError(
+                f"the ranks of this group did not agree on the slot size - {smallest} to {largest} "
+                f"bytes - so they would lay their ranges out differently. It is part of the "
+                f"contract between ranks, not a local choice: check that every rank was given the "
+                f"same {RUNAI_STREAMER_DEVICE_RING_MIN_TOTAL_GIB_ENV_VAR_NAME}, "
+                f"{RUNAI_STREAMER_DEVICE_RING_SLOTS_ENV_VAR_NAME}, "
+                f"{RUNAI_STREAMER_DEVICE_MEMORY_LIMIT_ENV_VAR_NAME} and "
+                f"{RUNAI_STREAMER_DEVICE_MEMORY_FRACTION_ENV_VAR_NAME}"
+            )
 
     def rank_memory_limit(self) -> int:
         """This rank's share of RUNAI_STREAMER_MEMORY_LIMIT, which is a NODE total.

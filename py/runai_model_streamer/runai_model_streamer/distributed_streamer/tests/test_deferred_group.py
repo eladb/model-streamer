@@ -1,15 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""RUNAI_STREAMER_DEFERRED_GROUP stays off unless it is exactly "1".
-
-The stock path builds the device group inside the free-memory reduction. The switch moves
-that reduction onto a gloo group and builds or reuses the device group only after the first
-read is submitted. These tests do not start a process group; the collectives are faked.
-"""
+"""RUNAI_STREAMER_DEFERRED_GROUP=1 runs the two startup reductions on gloo, so a load submits its
+read before any collective runs on the device group."""
 
 import os
+import types
 import unittest
+from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -17,285 +15,165 @@ import torch
 from runai_model_streamer.distributed_streamer import distributed_streamer as module
 from runai_model_streamer.distributed_streamer.distributed_streamer import (
     DEFERRED_GROUP_ENV_VAR_NAME,
-    DistributedStreamer,
+    _agree_on_gloo,
+    _discovery_entry,
     _distributedStreamer,
-    _slot_size_disagreement,
-    default_group_covers,
-    deferred_group_enabled,
-    distribution_ranks,
+    _settle_deferred_group,
+    deferred_group_requested,
 )
 
-GROUP = object()
-AGREE = object()
-WORLD = object()
+
+class TheSwitchIsOnlyTheDigitOne(unittest.TestCase):
+    def test_values(self):
+        for value, requested in ((None, False), ("1", True), ("0", False), ("", False),
+                                 ("true", False), ("yes", False), ("2", False)):
+            with self.subTest(value=value), patch.dict(os.environ):
+                os.environ.pop(DEFERRED_GROUP_ENV_VAR_NAME, None)
+                if value is not None:
+                    os.environ[DEFERRED_GROUP_ENV_VAR_NAME] = value
+                self.assertEqual(deferred_group_requested(), requested)
 
 
-def _min_reduce(tensor, op=None, group=None):
-    """Leave the local value in place. Records where the reduction ran."""
-    _min_reduce.calls.append((str(tensor.device), group))
+class DiscoveryCarriesTheSwitch(unittest.TestCase):
+    def entry(self, value, bound_device_id=None):
+        fake_dist = MagicMock()
+        fake_dist.group.WORLD.bound_device_id = bound_device_id
+        with patch.dict(os.environ), patch.object(module, "dist", fake_dist), \
+                patch.object(module.socket, "gethostname", return_value="node-a"):
+            os.environ.pop(DEFERRED_GROUP_ENV_VAR_NAME, None)
+            if value is not None:
+                os.environ[DEFERRED_GROUP_ENV_VAR_NAME] = value
+            return _discovery_entry()
+
+    def test_off_sends_the_plain_hostname(self):
+        self.assertEqual(self.entry(None), "node-a")
+        self.assertEqual(self.entry("0"), "node-a")
+
+    def test_on_tags_the_hostname(self):
+        self.assertEqual(self.entry("1"), ("node-a", False))
+
+    def test_on_reports_a_bound_device(self):
+        self.assertEqual(self.entry("1", torch.device("cuda", 0)), ("node-a", True))
 
 
-class TheSwitchIsOffUnlessItIsExactlyOne(unittest.TestCase):
-    def tearDown(self):
-        os.environ.pop(DEFERRED_GROUP_ENV_VAR_NAME, None)
+class TheRanksSettleTheSwitchTogether(unittest.TestCase):
+    def settle(self, entries, rank=0):
+        fake_dist = MagicMock()
+        fake_dist.get_rank.return_value = rank
+        with patch.object(module, "dist", fake_dist), patch.object(module, "logger") as logger:
+            hostnames, agreed = _settle_deferred_group(entries)
+        return hostnames, agreed, logger
 
-    def test_unset_is_off(self):
-        os.environ.pop(DEFERRED_GROUP_ENV_VAR_NAME, None)
-        self.assertFalse(deferred_group_enabled())
+    def test_no_rank_asking_is_the_stock_gather(self):
+        hostnames, agreed, logger = self.settle(["a", "a", "b", "b"])
+        self.assertEqual(hostnames, ["a", "a", "b", "b"])
+        self.assertFalse(agreed)
+        logger.info.assert_not_called()
+        logger.warning.assert_not_called()
 
-    def test_only_the_digit_one_is_on(self):
-        for value in ("1",):
-            os.environ[DEFERRED_GROUP_ENV_VAR_NAME] = value
-            self.assertTrue(deferred_group_enabled(), value)
-        for value in ("", "0", "true", "True", "yes", "on", "2"):
-            os.environ[DEFERRED_GROUP_ENV_VAR_NAME] = value
-            self.assertFalse(deferred_group_enabled(), value)
+    def assertSilentOn(self, entries, *ranks):
+        for rank in ranks:
+            logger = self.settle(entries, rank=rank)[2]
+            logger.info.assert_not_called()
+            logger.warning.assert_not_called()
 
+    def test_every_rank_asking_defers(self):
+        entries = [("a", False), ("a", False), ("b", False), ("b", False)]
+        hostnames, agreed, logger = self.settle(entries, rank=0)
+        self.assertEqual(hostnames, ["a", "a", "b", "b"])
+        self.assertTrue(agreed)
+        logger.info.assert_called_once()
+        logger.warning.assert_not_called()
+        self.assertSilentOn(entries, 1, 2, 3)
 
-class RankListsMatchTheDistributionGroup(unittest.TestCase):
-    def test_local_ranks_are_this_nodes_list(self):
-        with patch.object(module, "is_global_distribution", return_value=False):
-            self.assertEqual(distribution_ranks(2, [[0, 1], [2, 3]]), [2, 3])
-            self.assertEqual(distribution_ranks(2, [[0, 1], [2, 3]]).index(2), 0)
+    def test_a_rank_that_does_not_ask_turns_it_off_everywhere(self):
+        entries = ["a", ("a", False), ("b", False), ("b", False)]
+        for rank in range(4):
+            self.assertFalse(self.settle(entries, rank=rank)[1])
+        logger = self.settle(entries, rank=1)[2]
+        message = logger.warning.call_args.args[0] % logger.warning.call_args.args[1:]
+        self.assertIn("3 of 4 ranks", message)
+        self.assertSilentOn(entries, 0, 2, 3)
 
-    def test_global_ranks_are_the_world_in_order(self):
-        with patch.object(module, "is_global_distribution", return_value=True), \
-                patch.object(module.dist, "is_initialized", return_value=True), \
-                patch.object(module.dist, "get_world_size", return_value=4):
-            self.assertEqual(distribution_ranks(3, [[0, 1], [2, 3]]), [0, 1, 2, 3])
-
-
-class TheDefaultGroupIsReusedOnlyWhenItIsTheDistributionGroup(unittest.TestCase):
-    def covers(self, ranks, backend, device, world_backend, world_size=None):
-        if world_size is None:
-            world_size = len(ranks)
-        with patch.object(module.dist, "is_initialized", return_value=True), \
-                patch.object(module.dist, "get_world_size", return_value=world_size), \
-                patch.object(module, "_default_world_group", return_value=WORLD), \
-                patch.object(module, "get_backend_for_device", return_value=world_backend):
-            return default_group_covers(ranks, backend, device)
-
-    def test_a_single_node_nccl_world_is_reused(self):
-        self.assertTrue(self.covers([0, 1, 2, 3], "nccl", "cuda:0", "nccl"))
-
-    def test_a_per_node_slice_is_not_the_world(self):
-        self.assertFalse(self.covers([0, 1, 2, 3], "nccl", "cuda:0", "nccl", world_size=8))
-
-    def test_a_gloo_world_is_not_a_device_group(self):
-        self.assertFalse(self.covers([0, 1], "nccl", "cuda:0", "gloo"))
-
-    def test_xccl_can_be_reused_for_xpu(self):
-        self.assertTrue(self.covers([0, 1], "xccl", "xpu:0", "xccl"))
+    def test_a_bound_device_turns_it_off_everywhere(self):
+        entries = [("a", True), ("a", True)]
+        _, agreed, logger = self.settle(entries, rank=0)
+        self.assertFalse(agreed)
+        message = logger.warning.call_args.args[0] % logger.warning.call_args.args[1:]
+        self.assertIn("device_id", message)
+        self.assertSilentOn(entries, 1)
 
 
-class FreeMemoryStaysOnTheStockGroupWhenTheSwitchIsOff(unittest.TestCase):
-    def tearDown(self):
-        os.environ.pop(DEFERRED_GROUP_ENV_VAR_NAME, None)
+class TheAgreementGroup(unittest.TestCase):
+    def setUp(self):
+        self.created = []
+        for patcher in (patch.object(module, "_group_cache", {}),
+                        patch.object(module, "_cache_job", None),
+                        patch.object(module.dist, "is_initialized", return_value=False),
+                        patch.object(module.dist, "get_world_size", return_value=4),
+                        patch.object(module.dist, "new_group", side_effect=self.new_group),
+                        patch.dict(os.environ)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        os.environ.pop("RUNAI_STREAMER_DIST_GLOBAL", None)
 
-    def streamer(self):
-        outer = DistributedStreamer.__new__(DistributedStreamer)
-        inner = MagicMock()
-        inner.create_group.return_value = GROUP
-        outer.distributed_streamer = inner
-        outer._agreement_group = None
-        outer.params = MagicMock()
-        return outer
+    def new_group(self, **kwargs):
+        self.created.append(kwargs)
+        return object()
 
-    def _reduce_on_cpu(self):
-        """all_reduce stand-in that records the requested device, then runs on CPU.
+    def group(self, seconds):
+        params = types.SimpleNamespace(groups_by_ranks=[[0, 1], [2, 3]], my_global_rank=2,
+                                       broadcast_timeout=timedelta(seconds=seconds))
+        return module.DistributedStreamer.get_agreement_group(types.SimpleNamespace(params=params))
 
-        This machine has no GPU, so a tensor on cuda cannot be built. The requested
-        device is what the production code asked for.
-        """
-        real = torch.tensor
+    def test_per_node_on_gloo_with_the_streamer_timeout(self):
+        self.group(7)
+        self.assertEqual(self.created, [
+            {"ranks": [0, 1], "timeout": timedelta(seconds=7), "backend": "gloo"},
+            {"ranks": [2, 3], "timeout": timedelta(seconds=7), "backend": "gloo"},
+        ])
 
-        def tensor(*args, **kwargs):
-            _min_reduce.devices.append(str(kwargs.get("device")))
-            kwargs = dict(kwargs)
-            kwargs["device"] = "cpu"
-            return real(*args, **kwargs)
+    def test_global_spans_the_job(self):
+        os.environ["RUNAI_STREAMER_DIST_GLOBAL"] = "1"
+        self.group(7)
+        self.assertEqual([kwargs["ranks"] for kwargs in self.created], [[0, 1, 2, 3]])
 
-        return tensor
-
-    def test_stock_builds_the_device_group_and_reduces_on_the_device(self):
-        os.environ.pop(DEFERRED_GROUP_ENV_VAR_NAME, None)
-        outer = self.streamer()
-        _min_reduce.calls = []
-        _min_reduce.devices = []
-        with patch.object(module, "device_free_memory", return_value=100), \
-                patch.object(module.torch, "tensor", side_effect=self._reduce_on_cpu()), \
-                patch.object(module.dist, "all_reduce", side_effect=_min_reduce):
-            self.assertEqual(outer.get_min_device_free_memory("cuda:0"), 100)
-        outer.distributed_streamer.create_group.assert_called_once()
-        self.assertEqual(_min_reduce.devices, ["cuda:0"])
-        self.assertEqual(_min_reduce.calls, [("cpu", GROUP)])
-
-    def test_the_switch_reduces_on_gloo_and_does_not_build_the_device_group(self):
-        os.environ[DEFERRED_GROUP_ENV_VAR_NAME] = "1"
-        outer = self.streamer()
-        outer._agreement_group = AGREE
-        _min_reduce.calls = []
-        _min_reduce.devices = []
-        with patch.object(module, "device_free_memory", return_value=100), \
-                patch.object(module.torch, "tensor", side_effect=self._reduce_on_cpu()), \
-                patch.object(module.dist, "all_reduce", side_effect=_min_reduce), \
-                patch.object(module, "_world_rank", return_value=0), \
-                patch.object(module, "_rank_where", return_value="world rank 0"):
-            self.assertEqual(outer.get_min_device_free_memory("cuda:0"), 100)
-        outer.distributed_streamer.create_group.assert_not_called()
-        self.assertEqual(_min_reduce.devices, ["cpu"])
-        self.assertEqual(_min_reduce.calls, [("cpu", AGREE)])
+    def test_kept_for_the_job_per_timeout(self):
+        first = self.group(7)
+        self.assertIs(self.group(7), first)
+        self.assertEqual(len(self.created), 2)
+        self.assertIsNot(self.group(8), first)
+        self.assertEqual(len(self.created), 4)
 
 
-class SlotAgreementOnGlooUsesTheSameContract(unittest.TestCase):
-    def streamer(self, size, sends_directly):
-        inner = _distributedStreamer.__new__(_distributedStreamer)
-        inner.agreement_group = AGREE
-        inner.slot_shape = (size, 2) if size else None
-        inner.sends_directly = sends_directly
-        return inner
-
-    def test_peers_that_match_pass_and_the_tensor_is_on_cpu(self):
-        seen = []
-
-        def fake(tensor, op=None, group=None):
-            seen.append((str(tensor.device), int(tensor[0].item()), group))
-
-        with patch.object(module.dist, "all_reduce", side_effect=fake), \
-                patch.object(module, "_rank_where", return_value="world rank 0"):
-            self.streamer(32, True)._check_the_group_agreed_on_gloo()
-        self.assertEqual(seen, [("cpu", 32, AGREE)])
-
-    def test_a_peer_that_packed_differently_is_refused(self):
-        def fake(tensor, op=None, group=None):
-            tensor[0] = 64
-            tensor[1] = -32
-
-        with patch.object(module.dist, "all_reduce", side_effect=fake):
-            with self.assertRaisesRegex(RuntimeError, "did not agree on the slot size"):
-                self.streamer(32, True)._check_the_group_agreed_on_gloo()
-
-    def test_the_message_is_the_stock_message(self):
-        with self.assertRaises(RuntimeError) as caught:
-            _slot_size_disagreement(32, 64)
-        message = str(caught.exception)
-        self.assertIn("32", message)
-        self.assertIn("64", message)
-        self.assertIn("RUNAI_STREAMER_DEVICE_RING_MIN_TOTAL_GIB", message)
-        self.assertIn("RUNAI_STREAMER_DEVICE_MEMORY_FRACTION", message)
+class AFailedAgreementLosesDistribution(unittest.TestCase):
+    def test_the_loss_is_recorded_and_the_error_raised(self):
+        with patch.object(module.dist, "all_reduce", side_effect=RuntimeError("timed out")), \
+                patch.object(module, "_lose_distribution") as lose:
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                _agree_on_gloo(torch.zeros(1, dtype=torch.int64), module.dist.ReduceOp.MIN, object())
+        lose.assert_called_once_with()
 
 
-class ABorrowedGroupIsNotDestroyed(unittest.TestCase):
-    def test_release_drops_the_reference_and_does_not_destroy_it(self):
-        inner = _distributedStreamer(None)
-        inner.distribution_group = WORLD
-        inner.group_is_borrowed = True
-        inner.group_is_cached = True
-        with patch.object(module.dist, "destroy_process_group") as destroy:
-            inner.release_group(poisoned=True)
-        destroy.assert_not_called()
-        self.assertIsNone(inner.distribution_group)
-        self.assertFalse(inner.group_is_borrowed)
+class AnIdleGroupIsDestroyedWithoutABarrier(unittest.TestCase):
+    def exit(self, idle):
+        streamer = _distributedStreamer(MagicMock())
+        group = object()
+        streamer.distribution_group = group
+        streamer.group_is_cached = False
+        streamer.group_is_idle = idle
+        with patch.object(module.torch.distributed, "barrier") as barrier, \
+                patch.object(module.dist, "destroy_process_group") as destroy:
+            streamer.__exit__(None, None, None)
+        destroy.assert_called_once_with(group=group)
+        self.assertIsNone(streamer.distribution_group)
+        return barrier
 
+    def test_an_idle_group_gets_no_barrier(self):
+        self.exit(idle=True).assert_not_called()
 
-class TheDeviceGroupIsBuiltAfterTheRead(unittest.TestCase):
-    def tearDown(self):
-        os.environ.pop(DEFERRED_GROUP_ENV_VAR_NAME, None)
-
-    def outer(self, still_distributed):
-        os.environ[DEFERRED_GROUP_ENV_VAR_NAME] = "1"
-        outer = DistributedStreamer.__new__(DistributedStreamer)
-        inner = _distributedStreamer.__new__(_distributedStreamer)
-        inner.stream_files_entered_at = 0.0
-        inner.group_is_borrowed = False
-        inner.create_group = MagicMock()
-        outer.distributed_streamer = inner
-        outer._defer_device_group = True
-        outer._agreement_group = AGREE
-        outer._stream_device = "cuda:1"
-        outer.is_distributed = still_distributed
-        outer.params = MagicMock()
-        outer.params.my_global_rank = 1
-        outer.params.groups_by_ranks = [[0, 1]]
-        outer.params.distribution_backend = "nccl"
-        outer.params.broadcast_timeout = None
-        return outer
-
-    def test_nobody_distributing_builds_nothing(self):
-        outer = self.outer(False)
-
-        def vote(tensor, op=None, group=None):
-            tensor.fill_(0)
-
-        with patch.object(module, "_group_cache", {("discovery",): object()}), \
-                patch.object(module.dist, "all_reduce", side_effect=vote), \
-                patch.object(module, "_rank_where", return_value="world rank 1"), \
-                patch.object(module, "timer", return_value=1.25):
-            outer._finish_deferred_device_group()
-        outer.distributed_streamer.create_group.assert_not_called()
-        self.assertFalse(outer._defer_device_group)
-        self.assertFalse(outer.distributed_streamer.group_is_borrowed)
-
-    def test_a_world_sized_nccl_group_is_the_callers_group(self):
-        outer = self.outer(True)
-
-        def vote(tensor, op=None, group=None):
-            tensor.fill_(1)
-
-        with patch.object(module, "_group_cache", {("discovery",): object()}), \
-                patch.object(module.dist, "all_reduce", side_effect=vote), \
-                patch.object(module, "distribution_ranks", return_value=[0, 1]), \
-                patch.object(module, "default_group_covers", return_value=True), \
-                patch.object(module, "_default_world_group", return_value=WORLD), \
-                patch.object(module, "_caches_for_this_job", return_value="job"), \
-                patch.object(module, "_rank_where", return_value="world rank 1 local rank 1"), \
-                patch.object(module, "timer", return_value=2.5):
-            outer._finish_deferred_device_group()
-        outer.distributed_streamer.create_group.assert_not_called()
-        self.assertIs(outer.distributed_streamer.distribution_group, WORLD)
-        self.assertTrue(outer.distributed_streamer.group_is_borrowed)
-        self.assertTrue(outer.distributed_streamer.group_is_cached)
-        self.assertEqual(outer.distributed_streamer.group_job, "job")
-
-    def test_a_smaller_group_is_built_and_not_borrowed(self):
-        outer = self.outer(True)
-
-        def vote(tensor, op=None, group=None):
-            tensor.fill_(1)
-
-        with patch.object(module, "_group_cache", {("discovery",): object()}), \
-                patch.object(module.dist, "all_reduce", side_effect=vote), \
-                patch.object(module, "distribution_ranks", return_value=[0, 1]), \
-                patch.object(module, "default_group_covers", return_value=False), \
-                patch.object(module, "_rank_where", return_value="world rank 1"), \
-                patch.object(module, "timer", return_value=3.0):
-            outer._finish_deferred_device_group()
-        outer.distributed_streamer.create_group.assert_called_once_with(outer.params)
-        self.assertFalse(outer.distributed_streamer.group_is_borrowed)
-
-
-class TheFirstReadLogNamesTheRankAndTheSeconds(unittest.TestCase):
-    def tearDown(self):
-        os.environ.pop(DEFERRED_GROUP_ENV_VAR_NAME, None)
-
-    def test_the_line_is_silent_when_the_switch_is_off(self):
-        os.environ.pop(DEFERRED_GROUP_ENV_VAR_NAME, None)
-        with patch.object(module.logger, "info") as info:
-            module._log_first_read(0.0, True, "cuda:0")
-        info.assert_not_called()
-
-    def test_the_line_reports_the_seconds_from_entry(self):
-        os.environ[DEFERRED_GROUP_ENV_VAR_NAME] = "1"
-        with patch.object(module, "_rank_where", return_value="world rank 3 local rank 3"), \
-                patch.object(module, "timer", return_value=10.5), \
-                patch.object(module.logger, "info") as info:
-            module._log_first_read(8.0, True, "cuda:3")
-        message = info.call_args.args[0] % info.call_args.args[1:]
-        self.assertIn("world rank 3 local rank 3", message)
-        self.assertIn("cuda:3", message)
-        self.assertIn("2.5000 s", message)
-        self.assertIn("first read submitted", message)
-        self.assertIn("stream_files() entry", message)
+    def test_a_group_streamed_through_keeps_the_barrier(self):
+        self.exit(idle=False).assert_called_once()
 
 
 if __name__ == "__main__":
