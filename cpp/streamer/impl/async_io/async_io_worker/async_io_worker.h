@@ -489,9 +489,11 @@ class AsyncIoWorker : public utils::CapacityWorker<Workload, QueuedChunk>
     // shrinks, so headroom bought here is pinned for the life of the worker.
     unsigned _copy_depth = DefaultCopyDepth;
 
-    // RUNAI_STREAMER_PREPIN, read with the engine, and whether this worker has asked its pool to
-    // prefill. Once per worker: the pool keeps what it pinned for the worker's life.
+    // RUNAI_STREAMER_PREPIN and RUNAI_STREAMER_PREPIN_BUFFERS, read with the engine, and whether this
+    // worker has asked its pool to prefill. Once per worker: the pool keeps what it pinned for the
+    // worker's life.
     bool _prepin = false;
+    unsigned _prepin_buffers = 0;
     bool _prefill_started = false;
 
     // Reads that landed no buffer and have not been issued. They hold their window slot, so the base

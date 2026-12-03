@@ -232,8 +232,9 @@ int runai_file_streamer_fs_readers_per_mount(
 // OPT IN: does nothing and returns Success unless RUNAI_STREAMER_PREPIN=1. Also does nothing for a
 // CPU destination or for object-storage URIs, neither of which is staged.
 //
-// Each asynchronous reader for these files builds its engine and pins, on a thread of its own, no
-// more buffers than its queue depth would use on demand. Call it after
+// Each asynchronous reader for these files builds its engine and pins, on a thread of its own, at
+// most RUNAI_STREAMER_PREPIN_BUFFERS buffers and no more than its queue depth would use on demand;
+// it pins the rest on demand. Call it after
 // RUNAI_STREAMER_PROCESS_GROUP_SIZE is set, since that divides the depth, and after
 // runai_file_streamer_set_fs_strategy, since it settles the filesystem strategy as a first
 // submission does.

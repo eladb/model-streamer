@@ -230,6 +230,7 @@ std::size_t AsyncIoWorker::capacity(const Workload & first)
 
     _device_out = std::make_unique<DeviceWriterClient>(_writer, buffers, _engine->depth() + _copy_depth);
     _prepin = Config::prepin();
+    _prepin_buffers = _prepin ? Config::prepin_buffers() : 0;
 
     LOG(INFO) << "Async io worker ready: " << _strategy << ", " << *_settings << ", direct reads "
               << direct_read_path(_async_direct, _strategy);
@@ -1295,7 +1296,7 @@ void AsyncIoWorker::start_prefill(common::Device device, size_t reads)
     }
     _prefill_started = true;
 
-    const unsigned ceiling = _engine->depth() + _copy_depth;
+    const unsigned ceiling = std::min(_engine->depth() + _copy_depth, _prepin_buffers);
     const unsigned buffers = reads == 0 ? ceiling : static_cast<unsigned>(std::min<size_t>(reads, ceiling));
 
     const auto code = _device_out->prefill(device, buffers);

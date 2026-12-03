@@ -515,4 +515,20 @@ TEST_F(Creation, Prepin_Is_Off_Unless_Set_To_One)
     EXPECT_TRUE(Config::prepin());
 }
 
+TEST_F(Creation, Prepin_Buffers_Default_To_Sixteen_And_Are_At_Least_One)
+{
+    {
+        const utils::temp::UnsetEnv unset(std::string("RUNAI_STREAMER_PREPIN_BUFFERS"));
+        EXPECT_EQ(Config::prepin_buffers(), Config::default_prepin_buffers);
+        EXPECT_EQ(Config::default_prepin_buffers, 16u);
+    }
+    {
+        const utils::temp::Env env(std::string("RUNAI_STREAMER_PREPIN_BUFFERS"), "4");
+        EXPECT_EQ(Config::prepin_buffers(), 4u);
+    }
+
+    const utils::temp::Env env(std::string("RUNAI_STREAMER_PREPIN_BUFFERS"), "0");
+    EXPECT_EQ(Config::prepin_buffers(), 1u);
+}
+
 }; // namespace runai::llm::streamer::impl

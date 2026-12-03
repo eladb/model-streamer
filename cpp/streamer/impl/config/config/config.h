@@ -158,6 +158,11 @@ struct Config
     // other value, or none, leaves it off. Read on every call, like fs_workers_per_mount.
     static bool prepin();
 
+    // RUNAI_STREAMER_PREPIN_BUFFERS: the most buffers that thread pins per reader, at least one. The
+    // reader pins the rest of its pool on demand, as it does without prepin.
+    static unsigned prepin_buffers();
+    static constexpr unsigned default_prepin_buffers = 16;
+
     // Caps a worker count at max_concurrency and narrows it, naming the variable it came from. Takes
     // the wide type the variables are parsed as, because capping after the narrowing is too late.
     static unsigned to_concurrency(unsigned long value, const char * source);

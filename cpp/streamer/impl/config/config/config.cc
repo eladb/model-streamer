@@ -148,6 +148,11 @@ bool Config::prepin()
     return utils::getenv<std::string>("RUNAI_STREAMER_PREPIN", "") == "1";
 }
 
+unsigned Config::prepin_buffers()
+{
+    return utils::getenv_positive<unsigned>("RUNAI_STREAMER_PREPIN_BUFFERS", default_prepin_buffers);
+}
+
 unsigned Config::to_concurrency(unsigned long value, const char * source)
 {
     // Caps BEFORE narrowing. The variables are parsed as 64-bit, so a cast alone would wrap:
