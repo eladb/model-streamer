@@ -236,7 +236,8 @@ int runai_file_streamer_fs_readers_per_mount(
 // staging pool - what its queue depth needs - on threads of its own, so the pinning overlaps whatever
 // the caller does next. No pool pins more than it would on demand. Call it after
 // RUNAI_STREAMER_PROCESS_GROUP_SIZE is set, since that divides the depth, and with the device the
-// submissions will name.
+// submissions will name. When it pins, it settles the filesystem strategy as a first submission
+// does, so runai_file_streamer_set_fs_strategy must come before it.
 //
 // bytesize  an upper bound on what the coming submissions read from these files. A reader pins no
 //           more buffers than its share of that needs. 0 means no bound.
