@@ -14,7 +14,6 @@ from runai_model_streamer.libstreamer import RUNAI_FILE_STREAMER_DEVICE_CUDA
 from runai_model_streamer.libstreamer import libstreamer
 
 PREPIN = "RUNAI_STREAMER_PREPIN"
-TIMESTAMP = r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}"
 SUPPORT = DeviceSupport(api_type=RUNAI_FILE_STREAMER_DEVICE_CUDA, new_event=None, current_stream=None)
 
 
@@ -87,13 +86,12 @@ class TestFileStreamerPrepin(unittest.TestCase):
         with FileStreamer() as fs:
             self.assertFalse(fs.prepin(["/model/a.safetensors"], 1 << 20, "cuda"))
 
-    def test_the_request_is_logged_with_timestamps(self):
+    def test_the_request_is_logged_with_its_duration(self):
         with FileStreamer() as fs, self.assertLogs(file_streamer_module.logger, level="DEBUG") as logs:
             fs.prepin(["/model/a.safetensors"], 0, "cuda")
         messages = [record.getMessage() for record in logs.records]
-        self.assertEqual(len(messages), 2, messages)
-        self.assertRegex(messages[0], rf"prepin request at {TIMESTAMP}: 1 file\(s\) to cuda:3, no bound")
-        self.assertRegex(messages[1], rf"prepin request returned at {TIMESTAMP} after [0-9.]+ ms: accepted")
+        self.assertEqual(len(messages), 1, messages)
+        self.assertRegex(messages[0], r"prepin request for 1 file\(s\) to cuda:3, no bound: accepted in [0-9.]+ ms")
 
     def test_the_library_takes_the_request(self):
         # The real binding and whichever library the suite runs with. A device the library cannot

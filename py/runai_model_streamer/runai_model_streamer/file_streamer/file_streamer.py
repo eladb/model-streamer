@@ -46,7 +46,6 @@ from runai_model_streamer.s3_utils.s3_utils import (
 )
 
 import torch
-from datetime import datetime
 from functools import partial
 from humanize import naturalsize
 from timeit import default_timer as timer
@@ -335,19 +334,12 @@ class FileStreamer:
             resolved = resolve_device(device_str)
             ordinal = 0 if resolved.index is None else resolved.index
             bound = f"at most {naturalsize(bytesize, binary=True)}" if bytesize else "no bound"
-            logger.debug(
-                f"[RunAI Streamer] prepin request at "
-                f"{datetime.now().isoformat(sep=' ', timespec='milliseconds')}: {len(local)} file(s) "
-                f"to {resolved}, {bound}")
 
             started = timer()
             taken = runai_prepin(self.streamer, local, bytesize, support.api_type, ordinal)
-            # The pins themselves start and end inside the library, which logs "prepin start" and
-            # "prepin end" per reader.
             logger.debug(
-                f"[RunAI Streamer] prepin request returned at "
-                f"{datetime.now().isoformat(sep=' ', timespec='milliseconds')} after "
-                f"{(timer() - started) * 1000:.1f} ms: {'accepted' if taken else 'not accepted'}")
+                f"[RunAI Streamer] prepin request for {len(local)} file(s) to {resolved}, {bound}: "
+                f"{'accepted' if taken else 'not accepted'} in {(timer() - started) * 1000:.1f} ms")
             return taken
         except Exception:
             logger.debug("[RunAI Streamer] prepin skipped", exc_info=True)
