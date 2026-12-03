@@ -652,6 +652,27 @@ String `0` or `1`
 
 `0`
 
+### RUNAI_STREAMER_OVERLAP_GROUP
+
+Starts each rank's own reads before the distribution group is created, under distributed streaming.
+
+Without this setting, the ranks create the distribution group and run its first collective, which
+builds the NCCL (or XCCL) communicator, before any rank reads its share of the files. Set to `1`, the
+ranks agree the smallest free device memory over the gloo group that discovered the local ranks,
+each rank starts reading its share into its ring, and the group and its communicator are built
+while those reads run. Only the exchange of tensors between the ranks waits for the group.
+
+If the group cannot be created, the rank waits for the reads it started and streams the whole load
+without distribution, as it does when creation fails without this setting.
+
+#### Values accepted
+
+`1` - ON. Any other value, or unset, is OFF.
+
+#### Default value
+
+Unset (OFF)
+
 ### RUNAI_STREAMER_GCS_USE_GRPC
 
 Enables the gRPC transport for the GCS client, which utilizes direct connectivity for higher throughput and lower latency when running within Google Cloud.
