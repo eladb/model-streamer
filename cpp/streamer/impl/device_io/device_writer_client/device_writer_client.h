@@ -35,8 +35,9 @@ namespace runai::llm::streamer::impl
 // event on another's stream is CUDA_ERROR_INVALID_HANDLE. Measured on 4x B200. Splitting the events -
 // a few hundred bytes each - is what lets the buffers, at 16 MiB each, stay shared.
 //
-// NOTHING EXISTS until the first take(): no pinned memory, no stream, no thread, no driver. So a
-// worker can own one unconditionally instead of deciding whether it might ever see a device.
+// NOTHING EXISTS until the first take() or prefill(): no pinned memory, no stream, no thread, no
+// driver. So a worker can own one unconditionally instead of deciding whether it might ever see a
+// device.
 class DeviceWriterClient
 {
  public:
@@ -85,6 +86,10 @@ class DeviceWriterClient
     // An INVALID buffer means every one is in flight. Not an error: an async engine treats it as one
     // more reason to wait for completions instead of submitting.
     common::ResponseCode take(common::Device device, StagingBuffer & out);
+
+    // Opens `device` and builds the pool as take() would, then has the pool pin up to `buffers`
+    // buffers on `threads` threads of its own (StagingPool::prefill). Returns once they are started.
+    common::ResponseCode prefill(common::Device device, unsigned buffers, unsigned threads);
 
     // Copies `bytesize` bytes from `skip` bytes into `buffer` to `destination`, then takes the buffer
     // back once that copy has landed. Returns as soon as the copy is ENQUEUED.
@@ -142,6 +147,10 @@ class DeviceWriterClient
     //
     // Only on a change, which is almost never: a submission names one device.
     common::ResponseCode bind(common::Device device, const DeviceWriter::Channel & channel);
+
+    // The channel for `device`, bound on this thread, with the pool built. What take() and prefill()
+    // both need before touching the pool.
+    common::ResponseCode ready(common::Device device);
 
     const std::shared_ptr<DeviceWriter> _writer;
     const Buffers _buffers;

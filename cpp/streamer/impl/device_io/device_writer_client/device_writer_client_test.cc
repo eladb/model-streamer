@@ -377,6 +377,52 @@ TEST_F(DeviceWriterClientTest, A_Slab_Never_Overshoots_The_Window)
     EXPECT_EQ(_backend->opened(0)->host_alloc_sizes.at(0), 3 * Buffer);
 }
 
+// prefill() is a first touch too: it opens the device and builds the same pool take() would, and the
+// pins land on the pool's threads. The takes that follow find them ready.
+TEST_F(DeviceWriterClientTest, Prefill_Builds_The_Pool_And_Pins_Ahead_Of_The_First_Take)
+{
+    DeviceWriterClient client(_writer, geometry(4 * Buffer), 8);
+
+    ASSERT_EQ(client.prefill(common::Device::cuda(0), 8, 2), common::ResponseCode::Success);
+    EXPECT_EQ(client.devices(), 1u);
+    ASSERT_TRUE(eventually([&]() { return client.buffers() == 8u; }));
+
+    const auto device = _backend->opened(0);
+    ASSERT_TRUE(eventually([&]() { return device->host_allocs.load() == 2u; }));
+
+    for (unsigned i = 0; i < 8; ++i)
+    {
+        StagingBuffer buffer;
+        ASSERT_EQ(client.take(common::Device::cuda(0), buffer), common::ResponseCode::Success);
+        EXPECT_TRUE(buffer.valid()) << "buffer " << i;
+    }
+    EXPECT_EQ(device->host_allocs, 2u) << "a take pinned what the prefill had";
+}
+
+TEST_F(DeviceWriterClientTest, Prefill_Of_An_Unopenable_Device_Is_Reported)
+{
+    _backend->fail_open_device_at = 1;
+
+    DeviceWriterClient client(_writer, geometry(), 4);
+
+    EXPECT_EQ(client.prefill(common::Device::cuda(0), 4, 2), common::ResponseCode::InvalidDevice);
+    EXPECT_EQ(client.buffers(), 0u);
+}
+
+// Dropping a client mid-prefill waits for the pins in flight and frees every one, as it frees a pool
+// that grew on demand.
+TEST_F(DeviceWriterClientTest, Dropping_The_Client_During_A_Prefill_Returns_Everything)
+{
+    {
+        DeviceWriterClient client(_writer, geometry(Buffer), 64);
+        ASSERT_EQ(client.prefill(common::Device::cuda(0), 64, 4), common::ResponseCode::Success);
+    }
+
+    const auto device = _backend->opened(0);
+    EXPECT_EQ(device->host_frees.load(), device->host_allocs.load());
+    EXPECT_TRUE(device->live_host.empty()) << "nothing left pinned";
+}
+
 // A worker holds workloads from several submissions at once, so its copies interleave across devices
 // out of one pool. Each must land on the device its own write named, and every buffer must come back
 // whichever device it went to.

@@ -153,6 +153,16 @@ struct Config
     // Costs pinned memory and queue depth per worker, so it is opt in.
     static unsigned fs_workers_per_mount();
 
+    // RUNAI_STREAMER_PREPIN=1: an async reader pins its staging pool on threads of the pool's own
+    // before its first device read, rather than one slab at a time on the thread that submits. Any
+    // other value, or none, leaves it off. Read on every call, like fs_workers_per_mount.
+    static bool prepin();
+
+    // RUNAI_STREAMER_PREPIN_THREADS: the threads one pool pins on, capped at max_prepin_threads.
+    static unsigned prepin_threads();
+    static constexpr unsigned default_prepin_threads = 4;
+    static constexpr unsigned max_prepin_threads = 64;
+
     // Caps a worker count at max_concurrency and narrows it, naming the variable it came from. Takes
     // the wide type the variables are parsed as, because capping after the narrowing is too late.
     static unsigned to_concurrency(unsigned long value, const char * source);

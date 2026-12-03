@@ -2559,4 +2559,219 @@ TEST(AsyncIoWorkerDevice, A_Host_Workload_Touches_No_Device)
     EXPECT_EQ(fixture.got_at(0, 600), fixture.expected_at(0, 600));
 }
 
+// --- RUNAI_STREAMER_PREPIN ---------------------------------------------------------------------
+
+namespace
+{
+
+Workload prefill_workload(const Fixture & fixture, common::Device device, size_t bytesize)
+{
+    Workload out;
+    out.prefill = Workload::Prefill{ device, bytesize, fixture.config };
+    return out;
+}
+
+bool pinned_off(const std::shared_ptr<device::MockDevice> & device, std::thread::id thread)
+{
+    for (const auto & caller : device->host_alloc_threads)
+    {
+        if (caller == thread)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+// Unset, a prefill workload builds the engine as any first workload does and pins nothing: the pool
+// is still built on the first take.
+TEST(AsyncIoWorkerPrepin, Without_Prepin_A_Prefill_Pins_Nothing)
+{
+    const utils::temp::UnsetEnv prepin("RUNAI_STREAMER_PREPIN");
+
+    auto mock = std::make_shared<device::MockBackend>();
+    Fixture fixture({ ChunkSize, ChunkSize, ChunkSize });
+    DeviceDriver driver(mock);
+
+    driver.execute(prefill_workload(fixture, common::Device::cuda(0), 3 * ChunkSize));
+
+    EXPECT_EQ(mock->opens, 0u) << "a prefill opened the device with RUNAI_STREAMER_PREPIN unset";
+    EXPECT_EQ(driver.worker.staging_buffers(), 0u);
+
+    driver.execute(fixture.workload("", common::Device::cuda(0)));
+    driver.issue();
+    driver.engine->complete_all();
+    driver.route();
+    driver.settle();
+
+    for (const auto & r : drain_responses(*fixture.responder, 3))
+    {
+        EXPECT_EQ(r.ret, common::ResponseCode::Success);
+    }
+    EXPECT_FALSE(pinned_off(mock->opened(0), std::this_thread::get_id())) << "pinned on the first take, as before";
+}
+
+// The prefill runs before any read: the reads that follow find their buffers pinned, and none of the
+// pins were made on the thread that submits them.
+TEST(AsyncIoWorkerPrepin, A_Prefill_Pins_Before_The_First_Read_Off_The_Submitting_Thread)
+{
+    const utils::temp::Env prepin("RUNAI_STREAMER_PREPIN", "1");
+
+    auto mock = std::make_shared<device::MockBackend>();
+    Fixture fixture({ ChunkSize, ChunkSize, ChunkSize });
+    DeviceDriver driver(mock, 8);
+
+    driver.execute(prefill_workload(fixture, common::Device::cuda(0), 3 * ChunkSize));
+
+    for (unsigned i = 0; i < 5000 && driver.worker.staging_buffers() < 3; ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(driver.worker.staging_buffers(), 3u) << "three chunks to read, three buffers pinned";
+
+    const auto device = mock->opened(0);
+    ASSERT_NE(device, nullptr);
+    const unsigned allocs = device->host_allocs;
+
+    driver.execute(fixture.workload("", common::Device::cuda(0)));
+    driver.issue();
+    EXPECT_EQ(driver.in_flight().size(), 3u) << "a read waited although its buffer was pinned";
+
+    driver.engine->complete_all();
+    driver.route();
+    driver.settle();
+
+    for (const auto & r : drain_responses(*fixture.responder, 3))
+    {
+        EXPECT_EQ(r.ret, common::ResponseCode::Success);
+    }
+    EXPECT_EQ(fixture.got_at(0, 3 * ChunkSize), fixture.expected_at(0, 3 * ChunkSize));
+
+    EXPECT_EQ(device->host_allocs, allocs) << "a read pinned what the prefill had";
+    EXPECT_TRUE(pinned_off(device, std::this_thread::get_id()));
+}
+
+// A request smaller than the window pins only what it reads, not the window.
+TEST(AsyncIoWorkerPrepin, A_Prefill_Is_Capped_By_What_The_Request_Reads)
+{
+    const utils::temp::Env prepin("RUNAI_STREAMER_PREPIN", "1");
+
+    auto mock = std::make_shared<device::MockBackend>();
+    Fixture fixture({ ChunkSize });
+    DeviceDriver driver(mock, 64);
+
+    driver.execute(prefill_workload(fixture, common::Device::cuda(0), 2 * ChunkSize - 1));
+
+    for (unsigned i = 0; i < 5000 && driver.worker.staging_buffers() < 2; ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_EQ(driver.worker.staging_buffers(), 2u);
+}
+
+// Without a size the prefill pins the window, which is what a request that fills it pins anyway.
+TEST(AsyncIoWorkerPrepin, A_Prefill_Of_Unknown_Size_Pins_The_Window)
+{
+    const utils::temp::Env prepin("RUNAI_STREAMER_PREPIN", "1");
+    const utils::temp::Env copy_depth("RUNAI_STREAMER_INTERNAL_DEVICE_COPY_DEPTH", 2);
+
+    auto mock = std::make_shared<device::MockBackend>();
+    Fixture fixture({ ChunkSize });
+    DeviceDriver driver(mock, 8);
+
+    driver.execute(prefill_workload(fixture, common::Device::cuda(0), 0));
+
+    for (unsigned i = 0; i < 5000 && driver.worker.staging_buffers() < 10; ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(driver.worker.staging_buffers(), 10u) << "the window and the copies behind it";
+}
+
+// With no prefill workload, the first workload bound for a device starts one, sized by its own chunks.
+// Its reads wait for the pool's threads rather than pinning beside them.
+TEST(AsyncIoWorkerPrepin, The_First_Device_Workload_Starts_A_Prefill)
+{
+    const utils::temp::Env prepin("RUNAI_STREAMER_PREPIN", "1");
+
+    auto mock = std::make_shared<device::MockBackend>();
+    Fixture fixture({ ChunkSize, ChunkSize, ChunkSize });
+    DeviceDriver driver(mock, 8);
+
+    driver.execute(fixture.workload("", common::Device::cuda(0)));
+
+    for (unsigned i = 0; i < 5000 && driver.in_flight().size() < 3; ++i)
+    {
+        driver.route();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(driver.in_flight().size(), 3u);
+
+    driver.engine->complete_all();
+    driver.route();
+    driver.settle();
+
+    for (const auto & r : drain_responses(*fixture.responder, 3))
+    {
+        EXPECT_EQ(r.ret, common::ResponseCode::Success);
+    }
+    EXPECT_EQ(fixture.got_at(0, 3 * ChunkSize), fixture.expected_at(0, 3 * ChunkSize));
+
+    EXPECT_EQ(driver.worker.staging_buffers(), 3u);
+    EXPECT_TRUE(pinned_off(mock->opened(0), std::this_thread::get_id()));
+}
+
+// Host destinations have no staging pool to fill, so prepin changes nothing for them.
+TEST(AsyncIoWorkerPrepin, A_Host_Workload_Starts_No_Prefill)
+{
+    const utils::temp::Env prepin("RUNAI_STREAMER_PREPIN", "1");
+
+    auto mock = std::make_shared<device::MockBackend>();
+    Fixture fixture({ 100, 200, 300 });
+    DeviceDriver driver(mock);
+
+    driver.execute(prefill_workload(fixture, common::Device::host(), 600));
+    driver.execute(fixture.workload());
+    driver.issue();
+    driver.engine->complete_all();
+    driver.route();
+
+    for (const auto & r : drain_responses(*fixture.responder, 3))
+    {
+        EXPECT_EQ(r.ret, common::ResponseCode::Success);
+    }
+    EXPECT_EQ(mock->opens, 0u);
+}
+
+// A prefill that cannot open the device fails no range: the first read opens it as it would without
+// one, and reports the failure if it is still there.
+TEST(AsyncIoWorkerPrepin, A_Prefill_That_Cannot_Open_The_Device_Leaves_It_To_The_First_Read)
+{
+    const utils::temp::Env prepin("RUNAI_STREAMER_PREPIN", "1");
+
+    auto mock = std::make_shared<device::MockBackend>();
+    mock->fail_open_device_at = 1;
+
+    Fixture fixture({ 100, 200, 300 });
+    DeviceDriver driver(mock);
+
+    driver.execute(prefill_workload(fixture, common::Device::cuda(0), 600));
+    EXPECT_EQ(driver.worker.staging_buffers(), 0u);
+
+    driver.execute(fixture.workload("", common::Device::cuda(0)));
+    driver.issue();
+    driver.engine->complete_all();
+    driver.route();
+    driver.settle();
+
+    for (const auto & r : drain_responses(*fixture.responder, 3))
+    {
+        EXPECT_EQ(r.ret, common::ResponseCode::Success);
+    }
+    EXPECT_EQ(mock->opens, 2u) << "the prefill's open, then the first read's";
+}
+
 }; // namespace runai::llm::streamer::impl

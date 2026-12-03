@@ -177,6 +177,9 @@ class AsyncIoWorker : public utils::CapacityWorker<Workload, QueuedChunk>
     // Register the workload and queue its chunks. Zero-sized tasks are completed here: they appear in
     // no chunk (chunk_splitter.h), so nothing will ever complete for them, and they still owe a
     // response each.
+    //
+    // With RUNAI_STREAMER_PREPIN=1, a Workload::prefill, or else the first workload bound for a
+    // device, starts the staging pool's prefill before anything of it is staged.
     void enqueue(Workload && workload) override;
 
     // Stage one chunk. Staging is not issuing - flush() does that - so this must not block.
@@ -255,6 +258,11 @@ class AsyncIoWorker : public utils::CapacityWorker<Workload, QueuedChunk>
     // Give this chunk somewhere to land when its destination is a device. `error` is set only on
     // Failed.
     Staged stage_into_device_buffer(posix_io::RequestId id, const Batch & batch, common::ResponseCode & error);
+
+    // Has the staging pool pin, for reads bound for `device`, as many buffers as `reads` reads can use
+    // at once - never more than the pool's ceiling, which 0 also means. Once per worker, and only
+    // with RUNAI_STREAMER_PREPIN=1.
+    void start_prefill(common::Device device, size_t reads);
 
     // Issue the copy for a landed chunk. Its tasks are answered from complete_copy() instead, once the
     // bytes are actually on the device. False when the copy could not be enqueued at all, and the
@@ -480,6 +488,11 @@ class AsyncIoWorker : public utils::CapacityWorker<Workload, QueuedChunk>
     // copy stage holds well under one buffer at the rates we have measured, and the pool never
     // shrinks, so headroom bought here is pinned for the life of the worker.
     unsigned _copy_depth = DefaultCopyDepth;
+
+    // RUNAI_STREAMER_PREPIN, read with the engine, and whether this worker has asked its pool to
+    // prefill. Once per worker: the pool keeps what it pinned for the worker's life.
+    bool _prepin = false;
+    bool _prefill_started = false;
 
     // Reads that landed no buffer and have not been issued. They hold their window slot, so the base
     // admits no more work for them, and resume_waiting() retries them on every turn.

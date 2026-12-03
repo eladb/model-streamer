@@ -226,6 +226,32 @@ int runai_file_streamer_fs_readers_per_mount(
     unsigned *    out_readers
 );
 
+// Starts pinning, ahead of the submissions that will read `paths` into `device`, the staging buffers
+// those reads go through, and returns without waiting for it. Reads nothing and owes no response.
+//
+// OPT IN: unless RUNAI_STREAMER_PREPIN=1 it does nothing and returns Success. It also does nothing for
+// a CPU destination, which is never staged, and for object-storage URIs.
+//
+// Each asynchronous reader that will serve these files builds its engine now and pins up to its full
+// staging pool - what its queue depth needs - on threads of its own, so the pinning overlaps whatever
+// the caller does next. No pool pins more than it would on demand. Call it after
+// RUNAI_STREAMER_PROCESS_GROUP_SIZE is set, since that divides the depth, and with the device the
+// submissions will name.
+//
+// bytesize  an upper bound on what the coming submissions read from these files. A reader pins no
+//           more buffers than its share of that needs. 0 means no bound.
+//
+// ret is Success, InvalidParameterError for a null streamer or null paths with num_paths above zero,
+// InvalidDevice or UnsupportedDeviceType as runai_file_streamer_request answers them, or the code the
+// filesystem strategy failed to resolve with.
+int runai_file_streamer_prepin(
+    void *                  streamer,
+    const char **           paths,
+    unsigned                num_paths,
+    size_t                  bytesize,
+    RunaiFileStreamerDevice device
+);
+
 // List files at the given object storage prefix.
 //
 // streamer is a handle from runai_file_streamer_start; listing reuses its object-storage clients, backend handle and

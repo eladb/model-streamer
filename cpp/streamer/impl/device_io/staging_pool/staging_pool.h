@@ -5,12 +5,15 @@
 
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <thread>
 #include <vector>
 
 #include "device/device.h"
@@ -98,9 +101,10 @@ class StagingPool
 
     // A free buffer. Registers another slab when none is free and the ceiling allows. NEVER waits.
     //
-    // Success with an INVALID buffer means every buffer is in flight. It is not an error: an async
-    // engine treats it as one more reason not to submit and falls through to waiting for
-    // completions, which is the backpressure that bounds pinned memory.
+    // Success with an INVALID buffer means every buffer is in flight, or that a prefill is still
+    // pinning the next one. It is not an error: an async engine treats it as one more reason not to
+    // submit and falls through to waiting for completions, which is the backpressure that bounds
+    // pinned memory.
     common::ResponseCode try_acquire(StagingBuffer & out);
 
     // The same, but waits for a buffer to come back rather than reporting none. For a caller with
@@ -108,6 +112,17 @@ class StagingPool
     //
     // An invalid buffer means the pool was stopped.
     common::ResponseCode acquire(StagingBuffer & out);
+
+    // Grows the pool to `buffers` buffers ahead of demand on up to `threads` threads of its own, each
+    // bound to the device, and returns at once. Never past the ceiling.
+    //
+    // A slab a prefill thread is pinning counts against the ceiling from the moment it is planned, and
+    // no consumer pins a slab while one is: it takes a free buffer or reports none. So the pool never
+    // holds more pinned memory, even for a moment, than it would without this.
+    //
+    // Called by the consumer, and once: a later call does nothing. The threads stop at stop(), at the
+    // first failed pin, or once the target is met; the destructor joins them.
+    void prefill(unsigned buffers, unsigned threads);
 
     // Hand a buffer back once its copy has landed. The StreamWaiter calls this.
     void release(const StagingBuffer & buffer);
@@ -155,15 +170,25 @@ class StagingPool
     unsigned retired() const;
     unsigned created() const;
     unsigned slabs() const;
+    bool prefilling() const;
 
  private:
-    // How many buffers the next slab yields, and how many bytes that is. Zero when the pool is at its
-    // ceiling. CALLER HOLDS THE LOCK: it reads how many buffers exist.
-    unsigned plan_slab(size_t & bytesize) const;
+    // How many buffers the next slab yields, at most `limit`, and how many bytes that is. Zero when the
+    // pool is at its ceiling. CALLER HOLDS THE LOCK: it reads how many buffers exist.
+    unsigned plan_slab(size_t & bytesize, unsigned limit = std::numeric_limits<unsigned>::max()) const;
 
     // Pin a slab and hand out a buffer from it. Called with NO lock held - pinning 16 MiB takes about
     // 4 ms, and holding the lock across it would stall every release() that lands meanwhile.
     common::ResponseCode add_slab(size_t bytesize, unsigned per_slab, StagingBuffer & out);
+
+    // Cut `per_slab` buffers out of a pinned slab and make them free. CALLER HOLDS THE LOCK.
+    void publish(device::OwnedPinned slab, size_t bytesize, unsigned per_slab);
+
+    // One prefill thread: plan a slab under the lock, pin it without, publish it, repeat.
+    void prefill_slabs();
+
+    // Whether a prefill thread is pinning a slab or will plan another. CALLER HOLDS THE LOCK.
+    bool prefill_pending() const;
 
     // A buffer that is free right now, or false. CALLER HOLDS THE LOCK.
     bool hand_out(StagingBuffer & out);
@@ -212,6 +237,17 @@ class StagingPool
     // Slabs that must outlive this pool, by slab index. A retired buffer was cut from one of them and
     // the device may still be reading it.
     std::set<unsigned> _leaked_slabs;
+
+    // Buffers prefill threads have planned and not yet published, which plan_slab counts against the
+    // ceiling; buffers still to plan; and the threads still running.
+    unsigned _reserved = 0;
+    unsigned _prefill_left = 0;
+    unsigned _prefill_running = 0;
+    bool _prefill_requested = false;
+    std::chrono::steady_clock::time_point _prefill_started;
+
+    // Joined by the destructor before any slab is freed: a running thread may still publish one.
+    std::vector<std::thread> _prefill_threads;
 };
 
 // Keeps pools alive past the worker that made them.

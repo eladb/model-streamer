@@ -145,9 +145,13 @@ AsyncIoWorker::~AsyncIoWorker()
 
 std::size_t AsyncIoWorker::capacity(const Workload & first)
 {
+    // A prefill reads nothing and carries its own config.
+    const bool prefill_only = first.batches().empty() && first.prefill.has_value() &&
+                              first.prefill->config != nullptr;
+
     // An empty workload carries no config to size anything from. The streamer skips these before
     // dispatch, so this is not a production path - throw and let the base discard it.
-    if (first.batches().empty())
+    if (first.batches().empty() && !prefill_only)
     {
         LOG(WARNING) << "Async io worker received an empty workload";
         throw common::Exception(common::ResponseCode::EmptyRequestError);
@@ -155,7 +159,8 @@ std::size_t AsyncIoWorker::capacity(const Workload & first)
 
     // Resolved HERE, not at construction: depth is divided by RUNAI_STREAMER_PROCESS_GROUP_SIZE, and
     // the window size the base wants IS the engine's depth. One moment, one place.
-    _settings.emplace(*first.batches().front().config, _node_wide_depth);
+    _settings.emplace(prefill_only ? *first.prefill->config : *first.batches().front().config,
+                      _node_wide_depth);
 
     posix_io::AsyncIoConfig config;
     config.depth = _settings->depth();
@@ -224,6 +229,7 @@ std::size_t AsyncIoWorker::capacity(const Workload & first)
                                                    DefaultCopyDepth, 0u);
 
     _device_out = std::make_unique<DeviceWriterClient>(_writer, buffers, _engine->depth() + _copy_depth);
+    _prepin = Config::prepin();
 
     LOG(INFO) << "Async io worker ready: " << _strategy << ", " << *_settings << ", direct reads "
               << direct_read_path(_async_direct, _strategy);
@@ -289,6 +295,34 @@ void AsyncIoWorker::enqueue(Workload && workload)
         wl.workload = std::move(workload);
         report_workload(wl, _engine_error);
         return;
+    }
+
+    if (workload.prefill.has_value())
+    {
+        const size_t chunk = _settings->chunk_bytesize();
+        const size_t bytesize = workload.prefill->bytesize;
+        start_prefill(workload.prefill->device, bytesize == 0 ? 0 : (bytesize + chunk - 1) / chunk);
+
+        if (workload.batches().empty())
+        {
+            return;
+        }
+    }
+
+    // Started before pump() stages a chunk of this workload, so the pool's own threads do the pinning
+    // its first reads would otherwise do here, one slab at a time.
+    if (_prepin && !_prefill_started && reads_through_staging(workload.device()))
+    {
+        size_t chunks = 0;
+        for (const auto & batch : workload.batches())
+        {
+            chunks += batch.chunks.size();
+        }
+
+        if (chunks != 0)
+        {
+            start_prefill(workload.device(), chunks);
+        }
     }
 
     // Adopt a measurement this worker did not have when its engine was built.
@@ -1251,6 +1285,25 @@ AsyncIoWorker::Staged AsyncIoWorker::stage_into_device_buffer(posix_io::RequestI
 
     _chunks.set_staging(id, buffer);
     return Staged::Yes;
+}
+
+void AsyncIoWorker::start_prefill(common::Device device, size_t reads)
+{
+    if (!_prepin || _prefill_started || _device_out == nullptr || !reads_through_staging(device))
+    {
+        return;
+    }
+    _prefill_started = true;
+
+    const unsigned ceiling = _engine->depth() + _copy_depth;
+    const unsigned buffers = reads == 0 ? ceiling : static_cast<unsigned>(std::min<size_t>(reads, ceiling));
+
+    const auto code = _device_out->prefill(device, buffers, Config::prepin_threads());
+    if (code != common::ResponseCode::Success)
+    {
+        // Nothing is pinned ahead, and the first read opens the device itself and reports this there.
+        LOG(WARNING) << "[RunAI Streamer] prepin cannot pin staging buffers for " << device << ": " << code;
+    }
 }
 
 bool AsyncIoWorker::issue_copy(posix_io::RequestId id, const InflightChunk & entry, const Batch & batch)

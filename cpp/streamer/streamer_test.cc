@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <gtest/gtest.h>
+#include <cstring>
 #include <map>
 #include <string>
 #include <vector>
@@ -989,6 +990,88 @@ TEST(Device, Is_Validated_At_The_Boundary)
     unsigned file_index = 0;
     unsigned index = 0;
     EXPECT_EQ(next_response(streamer, &file_index, &index), static_cast<int>(common::ResponseCode::Success));
+
+    runai_file_streamer_end(streamer);
+}
+
+// Unset, a prepin does nothing and answers Success. Its arguments are checked either way, the way
+// runai_file_streamer_request checks them.
+TEST(Prepin, Checks_Its_Arguments_And_Does_Nothing_Unless_Enabled)
+{
+    utils::temp::UnsetEnv prepin(std::string("RUNAI_STREAMER_PREPIN"));
+    const int success = static_cast<int>(common::ResponseCode::Success);
+
+    void * streamer = nullptr;
+    ASSERT_EQ(runai_file_streamer_start(&streamer), success);
+
+    utils::temp::File file(utils::random::buffer(128));
+    const char * path = file.path.c_str();
+
+    RunaiFileStreamerDevice device;
+    device.type = RUNAI_FILE_STREAMER_DEVICE_CUDA;
+    device.id = 0;
+
+    EXPECT_EQ(runai_file_streamer_prepin(streamer, &path, 1, 128, device), success);
+    EXPECT_EQ(runai_file_streamer_prepin(streamer, nullptr, 0, 0, device), success);
+
+    EXPECT_EQ(runai_file_streamer_prepin(nullptr, &path, 1, 128, device),
+              static_cast<int>(common::ResponseCode::InvalidParameterError));
+    EXPECT_EQ(runai_file_streamer_prepin(streamer, nullptr, 1, 128, device),
+              static_cast<int>(common::ResponseCode::InvalidParameterError));
+
+    RunaiFileStreamerDevice negative = device;
+    negative.id = -1;
+    EXPECT_EQ(runai_file_streamer_prepin(streamer, &path, 1, 128, negative),
+              static_cast<int>(common::ResponseCode::InvalidDevice));
+
+    RunaiFileStreamerDevice unknown = device;
+    unknown.type = static_cast<RunaiFileStreamerDeviceType>(RUNAI_FILE_STREAMER_DEVICE_CUDA + 1);
+    EXPECT_EQ(runai_file_streamer_prepin(streamer, &path, 1, 128, unknown),
+              static_cast<int>(common::ResponseCode::UnsupportedDeviceType));
+
+    runai_file_streamer_end(streamer);
+}
+
+// Enabled, the readers that would serve the file are started and asked to pin for the device. On a
+// host where that cannot happen they give up quietly, and the requests that follow are served as if
+// no prepin had been made.
+TEST(Prepin, Enabled_Leaves_The_Requests_That_Follow_Unchanged)
+{
+    utils::temp::Env prepin(std::string("RUNAI_STREAMER_PREPIN"), "1");
+    const int success = static_cast<int>(common::ResponseCode::Success);
+
+    void * streamer = nullptr;
+    ASSERT_EQ(runai_file_streamer_start(&streamer), success);
+
+    const size_t bytesize = 1 << 20;
+    auto data = utils::random::buffer(bytesize);
+    utils::temp::File file(data);
+    const char * path = file.path.c_str();
+
+    RunaiFileStreamerDevice device;
+    device.type = RUNAI_FILE_STREAMER_DEVICE_CUDA;
+    device.id = 0;
+    ASSERT_EQ(runai_file_streamer_prepin(streamer, &path, 1, bytesize, device), success);
+
+    RunaiFileStreamerDevice host;
+    host.type = RUNAI_FILE_STREAMER_DEVICE_CPU;
+    host.id = 0;
+    EXPECT_EQ(runai_file_streamer_prepin(streamer, &path, 1, bytesize, host), success);
+
+    std::vector<char> buffer(bytesize);
+    unsigned num_ranges = 1;
+    size_t offset = 0;
+    size_t size = bytesize;
+    void * dst = buffer.data();
+    SubmissionId submission_id = 0;
+    ASSERT_EQ(runai_file_streamer_request(streamer, &submission_id, 1, &path, &num_ranges, &offset, &size, &dst,
+                                          RunaiFileStreamerDevice{}),
+              success);
+
+    unsigned file_index = 0;
+    unsigned index = 0;
+    EXPECT_EQ(next_response(streamer, &file_index, &index), success);
+    EXPECT_EQ(std::memcmp(buffer.data(), data.data(), bytesize), 0);
 
     runai_file_streamer_end(streamer);
 }

@@ -85,7 +85,17 @@ struct Streamer
     // The response carries the submission_id.
     common::Response response(unsigned timeout_ms, bool & submission_done);
 
- 
+    // With RUNAI_STREAMER_PREPIN=1, has every asynchronous reader that would serve `paths` for
+    // `device` build its engine and start pinning its staging buffers, and returns without waiting.
+    // Otherwise, and for a destination that is not staged, it does nothing. Reads nothing and owes
+    // no response.
+    //
+    // `bytesize` bounds what the coming submissions read from `paths`; each reader pins no more
+    // buffers than its share of that needs. 0 means no bound below the reader's ceiling.
+    //
+    // Resolves the filesystem strategy, as the first submission would.
+    common::ResponseCode prepin(const std::vector<std::string> & paths, size_t bytesize, common::Device device);
+
     // Set the filesystem strategy candidates. Set-once, and rejected once resolution has happened -
     common::ResponseCode set_fs_strategy(const std::string & candidates);
 

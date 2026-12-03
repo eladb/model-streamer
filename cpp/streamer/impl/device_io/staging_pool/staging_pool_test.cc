@@ -8,6 +8,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <deque>
 #include <limits>
 #include <memory>
@@ -648,6 +650,291 @@ TEST(StagingPool, An_Untouched_Pool_Frees_Its_Slabs)
     }
 
     EXPECT_EQ(device->host_frees.load(), 1u) << "a healthy pool leaked its slab";
+}
+
+// --- prefill -----------------------------------------------------------------------------------
+
+namespace
+{
+
+// Polls rather than sleeps a fixed time, so a slow machine is not a failure and a fast one waits for
+// nothing.
+template <typename Predicate>
+bool eventually(Predicate predicate)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!predicate())
+    {
+        if (std::chrono::steady_clock::now() > deadline)
+        {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+// Lets held pins go when a test leaves early, so a failed assertion cannot leave the pool's destructor
+// waiting on them forever. Declared after the pool, so it runs first.
+struct ReleaseAllocs
+{
+    std::shared_ptr<device::MockDevice> mock;
+    ~ReleaseAllocs() { mock->release_host_allocs(); }
+};
+
+} // namespace
+
+// The pins happen on the pool's threads, which is the point: the thread that submits reads never
+// pays for them. Each of those threads binds the device first, since a context is per thread.
+TEST_F(StagingPoolTest, Prefill_Pins_On_Its_Own_Threads)
+{
+    StagingPool pool(_mock, params(8));   // two slabs of four
+
+    pool.prefill(8, 2);
+    ASSERT_TRUE(eventually([&]() { return !pool.prefilling(); }));
+
+    EXPECT_EQ(pool.created(), 8u);
+    EXPECT_EQ(_mock->host_allocs, 2u) << "one registration per slab, as on demand";
+    EXPECT_EQ(_mock->bind_calls, 2u) << "every pinning thread binds the device";
+
+    for (const auto & thread : _mock->host_alloc_threads)
+    {
+        EXPECT_NE(thread, std::this_thread::get_id()) << "the consumer's thread pinned a slab";
+    }
+
+    for (unsigned i = 0; i < 8; ++i)
+    {
+        StagingBuffer buffer;
+        ASSERT_EQ(pool.try_acquire(buffer), common::ResponseCode::Success);
+        EXPECT_TRUE(buffer.valid()) << "buffer " << i;
+    }
+    EXPECT_EQ(_mock->host_allocs, 2u) << "a prefilled buffer was pinned again on demand";
+}
+
+// A caller with less to read asks for fewer, and the pool pins only that. The rest of the window is
+// still there to grow into on demand.
+TEST_F(StagingPoolTest, Prefill_Stops_At_Its_Target)
+{
+    StagingPool pool(_mock, params(16));
+
+    pool.prefill(5, 4);
+    ASSERT_TRUE(eventually([&]() { return !pool.prefilling(); }));
+
+    EXPECT_EQ(pool.created(), 5u);
+    EXPECT_EQ(_mock->live_host_bytes, 5 * Buffer) << "the last slab is cut to the target";
+
+    std::vector<StagingBuffer> taken(6);
+    for (auto & buffer : taken)
+    {
+        ASSERT_EQ(pool.try_acquire(buffer), common::ResponseCode::Success);
+        ASSERT_TRUE(buffer.valid());
+    }
+    EXPECT_EQ(pool.created(), 9u) << "past the target, the pool grows a slab on demand as before";
+}
+
+TEST_F(StagingPoolTest, Prefill_Stops_At_The_Ceiling)
+{
+    StagingPool pool(_mock, params(6));
+
+    pool.prefill(100, 4);
+    ASSERT_TRUE(eventually([&]() { return !pool.prefilling(); }));
+
+    EXPECT_EQ(pool.created(), 6u);
+    EXPECT_EQ(_mock->peak_host_bytes, 6 * Buffer);
+}
+
+// While a prefill thread is pinning, a consumer that finds no free buffer reports none instead of
+// pinning a slab of its own - which is what keeps the memory pinned at once within the window.
+TEST_F(StagingPoolTest, A_Consumer_Does_Not_Pin_While_A_Prefill_Is_Pinning)
+{
+    StagingPool pool(_mock, params(4, Buffer));   // one buffer per slab
+
+    _mock->hold_host_allocs();
+    const ReleaseAllocs release{_mock};
+    pool.prefill(4, 2);
+    ASSERT_TRUE(eventually([&]() { return _mock->host_allocs_held == 2; }));
+
+    StagingBuffer buffer;
+    ASSERT_EQ(pool.try_acquire(buffer), common::ResponseCode::Success);
+    EXPECT_FALSE(buffer.valid());
+    EXPECT_EQ(_mock->host_allocs_held, 2u) << "the consumer started a pin of its own";
+
+    _mock->release_host_allocs();
+    ASSERT_TRUE(eventually([&]() { return !pool.prefilling(); }));
+
+    EXPECT_EQ(_mock->host_allocs, 4u);
+    EXPECT_EQ(_mock->peak_host_bytes, 4 * Buffer);
+
+    ASSERT_EQ(pool.try_acquire(buffer), common::ResponseCode::Success);
+    EXPECT_TRUE(buffer.valid());
+}
+
+// Consumer and prefill threads racing for the same pool still never pin more than the ceiling,
+// at any moment, and the consumer takes every buffer the prefill pinned.
+TEST_F(StagingPoolTest, A_Racing_Consumer_Never_Takes_The_Pool_Past_Its_Ceiling)
+{
+    constexpr unsigned Ceiling = 8;
+    StagingPool pool(_mock, params(Ceiling, Buffer));
+
+    pool.prefill(Ceiling, 4);
+
+    std::vector<StagingBuffer> held;
+    while (held.size() < Ceiling)
+    {
+        StagingBuffer buffer;
+        ASSERT_EQ(pool.try_acquire(buffer), common::ResponseCode::Success);
+        if (buffer.valid())
+        {
+            held.push_back(buffer);
+        }
+    }
+
+    ASSERT_TRUE(eventually([&]() { return !pool.prefilling(); }));
+
+    StagingBuffer none;
+    ASSERT_EQ(pool.try_acquire(none), common::ResponseCode::Success);
+    EXPECT_FALSE(none.valid());
+
+    EXPECT_EQ(_mock->host_allocs, Ceiling);
+    EXPECT_LE(_mock->peak_host_bytes, Ceiling * Buffer);
+
+    for (const auto & buffer : held)
+    {
+        pool.release(buffer);
+    }
+}
+
+// acquire() has nothing else to do, so it waits for the next prefill slab rather than pinning one
+// beside it.
+TEST_F(StagingPoolTest, Acquire_Waits_For_A_Prefill_Slab)
+{
+    StagingPool pool(_mock, params(2, Buffer));
+
+    _mock->hold_host_allocs();
+    const ReleaseAllocs release{_mock};
+    pool.prefill(2, 1);
+    ASSERT_TRUE(eventually([&]() { return _mock->host_allocs_held == 1; }));
+
+    std::atomic<bool> got{false};
+    std::thread waiter([&]()
+        {
+            StagingBuffer buffer;
+            EXPECT_EQ(pool.acquire(buffer), common::ResponseCode::Success);
+            EXPECT_TRUE(buffer.valid());
+            got.store(true, std::memory_order_release);
+        });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_FALSE(got.load(std::memory_order_acquire));
+    EXPECT_EQ(_mock->host_allocs_held, 1u) << "acquire started a pin of its own";
+
+    _mock->release_host_allocs();
+    waiter.join();
+    EXPECT_TRUE(got.load(std::memory_order_acquire));
+
+    ASSERT_TRUE(eventually([&]() { return !pool.prefilling(); }));
+    EXPECT_EQ(_mock->host_allocs, 2u);
+}
+
+// A pin that fails ends the prefill, and what is still missing is pinned on demand - where a read
+// can report the failure if it happens again.
+TEST_F(StagingPoolTest, A_Failed_Prefill_Pin_Leaves_Pinning_On_Demand)
+{
+    _mock->fail_host_alloc_at = 1;
+
+    StagingPool pool(_mock, params(4, Buffer));
+
+    pool.prefill(4, 1);
+    ASSERT_TRUE(eventually([&]() { return !pool.prefilling(); }));
+    EXPECT_EQ(pool.created(), 0u);
+
+    StagingBuffer buffer;
+    ASSERT_EQ(pool.try_acquire(buffer), common::ResponseCode::Success);
+    EXPECT_TRUE(buffer.valid());
+    EXPECT_EQ(_mock->host_allocs, 2u);
+}
+
+TEST_F(StagingPoolTest, A_Throwing_Prefill_Pin_Leaves_The_Pool_Usable)
+{
+    _mock->throw_host_alloc_at = 1;
+
+    StagingPool pool(_mock, params(4, Buffer));
+
+    pool.prefill(4, 1);
+    ASSERT_TRUE(eventually([&]() { return !pool.prefilling(); }));
+
+    StagingBuffer buffer;
+    ASSERT_EQ(pool.try_acquire(buffer), common::ResponseCode::Success);
+    EXPECT_TRUE(buffer.valid()) << "the throw left a reservation behind, and the pool cannot grow";
+}
+
+// A thread that cannot bind pins nothing, and the consumer pins on demand instead.
+TEST_F(StagingPoolTest, A_Prefill_Thread_That_Cannot_Bind_Pins_Nothing)
+{
+    _mock->fail_bind_thread = true;
+
+    StagingPool pool(_mock, params(4, Buffer));
+
+    pool.prefill(4, 2);
+    ASSERT_TRUE(eventually([&]() { return !pool.prefilling(); }));
+    EXPECT_EQ(_mock->host_allocs, 0u);
+
+    StagingBuffer buffer;
+    ASSERT_EQ(pool.try_acquire(buffer), common::ResponseCode::Success);
+    EXPECT_TRUE(buffer.valid());
+}
+
+TEST_F(StagingPoolTest, Only_The_First_Prefill_Runs)
+{
+    StagingPool pool(_mock, params(8, Buffer));
+
+    pool.prefill(2, 1);
+    pool.prefill(8, 1);
+    ASSERT_TRUE(eventually([&]() { return !pool.prefilling(); }));
+
+    EXPECT_EQ(pool.created(), 2u);
+}
+
+// stop() ends a prefill: the slab being pinned is published, and no other is started.
+TEST_F(StagingPoolTest, Stop_Ends_A_Prefill)
+{
+    StagingPool pool(_mock, params(8, Buffer));
+
+    _mock->hold_host_allocs();
+    const ReleaseAllocs release{_mock};
+    pool.prefill(8, 1);
+    ASSERT_TRUE(eventually([&]() { return _mock->host_allocs_held == 1; }));
+
+    pool.stop();
+    _mock->release_host_allocs();
+    ASSERT_TRUE(eventually([&]() { return !pool.prefilling(); }));
+
+    EXPECT_EQ(_mock->host_allocs, 1u);
+}
+
+// The destructor waits for a pin in progress before it frees anything, and then frees that slab
+// with the rest - the same teardown as a pool that grew on demand.
+TEST_F(StagingPoolTest, Teardown_Waits_For_A_Prefill_In_Progress)
+{
+    auto pool = std::make_unique<StagingPool>(_mock, params(4, Buffer));
+
+    _mock->hold_host_allocs();
+    const ReleaseAllocs release{_mock};
+    pool->prefill(4, 1);
+    ASSERT_TRUE(eventually([&]() { return _mock->host_allocs_held == 1; }));
+
+    std::thread releaser([&]()
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            _mock->release_host_allocs();
+        });
+
+    pool.reset();
+    releaser.join();
+
+    EXPECT_GE(_mock->host_allocs, 1u);
+    EXPECT_EQ(_mock->host_frees.load(), _mock->host_allocs.load());
+    EXPECT_TRUE(_mock->live_host.empty()) << "a slab pinned during teardown was never freed";
 }
 
 } // namespace runai::llm::streamer::impl

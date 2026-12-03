@@ -549,6 +549,75 @@ common::ResponseCode Streamer::async_request(
     return common::ResponseCode::Success;
 }
 
+common::ResponseCode Streamer::prepin(const std::vector<std::string> & paths, size_t bytesize, common::Device device)
+{
+    if (!Config::prepin() || !reads_through_staging(device))
+    {
+        return common::ResponseCode::Success;
+    }
+
+    // One empty range per file, so groups() probes its mount as a submission of it would. An
+    // object-storage URI names no mount, and its reads never reach an async reader.
+    std::vector<FileRanges> request;
+    request.reserve(paths.size());
+    for (const auto & path : paths)
+    {
+        if (try_parse_uri(path) == nullptr)
+        {
+            request.push_back(FileRanges{ path, { ReadRange{ 0, 0, nullptr } } });
+        }
+    }
+
+    if (request.empty())
+    {
+        return common::ResponseCode::Success;
+    }
+
+    if (const auto ret = _router.resolve(); ret != common::ResponseCode::Success)
+    {
+        return ret;
+    }
+
+    const auto groups = _router.groups(request, _config->fs_async_queue_depth, device,
+                                       [this](const std::string & fs_type)
+                                       { return _config->registers_buffers(fs_type); },
+                                       _config->fs_direct_async);
+
+    // The same reader count push_async builds per mount, so each reader is asked once. The ThreadPool
+    // hands a workload to whichever reader is free, so with several a reader can take two and leave
+    // one to pin on demand.
+    const unsigned asked = Config::fs_workers_per_mount();
+    std::set<int> seen;
+    unsigned requested = 0;
+
+    for (const int group : groups.by_file)
+    {
+        if (group < 0 || !seen.insert(group).second)
+        {
+            continue;
+        }
+
+        const unsigned readers = AsyncIoSettings::readers_within(asked, groups.depths[group]);
+        const size_t share = bytesize == 0 ? 0 : (bytesize + readers - 1) / readers;
+
+        for (unsigned reader = 0; reader < readers; ++reader)
+        {
+            Workload workload;
+            workload.direct_block = groups.blocks[group];
+            workload.prefill = Workload::Prefill{ device, share, _config };
+
+            _pools.push_async(groups.devices[group], groups.blocks[group], groups.depths[group],
+                              groups.registers[group], groups.async_direct[group], std::move(workload));
+            ++requested;
+        }
+    }
+
+    LOG(DEBUG) << "[RunAI Streamer] prepin requested from " << requested << " reader(s) for " << device
+               << ", " << request.size() << " file(s), "
+               << (bytesize == 0 ? std::string("no bound") : "at most " + std::to_string(bytesize) + " bytes");
+    return common::ResponseCode::Success;
+}
+
 void Streamer::drain_undispatched(SubmissionId submission_id, std::vector<Workload> & workloads, size_t from)
 {
     LOG(ERROR) << "Submission " << submission_id << " failed to dispatch; draining undispatched workloads as errors";
