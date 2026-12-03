@@ -150,6 +150,84 @@ Positive integer, at most 64. A larger value is capped, with a warning. Zero is 
 
 1
 
+### RUNAI_STREAMER_PREPIN
+
+Pins the staging buffers of a load into a GPU before its first data read.
+
+A read from a file system into a GPU goes through pinned host staging buffers. Without this
+setting, each asynchronous reader pins its buffers one at a time, as its reads need them, on the
+thread that submits those reads. Set to `1`, `SafetensorsStreamer` asks the readers to pin their
+buffers as the load starts, before it reads the safetensors headers. Helper threads pin them while
+the headers are read, so the first data reads find buffers ready.
+
+The readers pin no more than they would on demand: the same number of buffers at most, and no more
+than the load's files hold, so a small model pins only what it reads. Under distributed streaming
+each rank asks for its share of the files. The buffers are released when the streamer is closed,
+as they are without this setting.
+
+Nothing is pinned for reads into host memory, from object storage, with `sync_buffered`, or for a
+load filtered with `tensor_names`, which pin on demand as before.
+
+A load that is pinned for and then reads through host memory instead (for example when the device
+ring does not fit in device memory, or when distributed streaming stages through the host) keeps
+those buffers pinned, unused, until the streamer is closed.
+
+#### Values accepted
+
+`1` - ON. Any other value, or unset, is OFF.
+
+#### Default value
+
+Unset (OFF)
+
+### RUNAI_STREAMER_PREPIN_THREADS
+
+How many helper threads each reader pins its staging buffers on, with `RUNAI_STREAMER_PREPIN=1`.
+
+#### Values accepted
+
+Positive integer, at most 64. A larger value is capped, zero is read as one, and a value that is
+not a number is replaced by the default, with a warning.
+
+#### Default value
+
+4
+
+### RUNAI_STREAMER_PARALLEL_HEADERS
+
+Reads the safetensors headers of a load in one parallel pass.
+
+Without this setting the headers are read through the streamer in two passes, one for the 8-byte
+header sizes and one for the headers. Set to `1`, `SafetensorsStreamer` reads the header size and
+the header of every file in a single pass of plain reads on a thread pool, and parses and validates
+them exactly as before.
+
+Only for files on a local or network file system. A load with any file on object storage reads its
+headers through the streamer. So does a load in which any header cannot be read or parsed in
+parallel; the streamer then reads every header again, and a damaged file fails with the same error
+it does without this setting.
+
+#### Values accepted
+
+`1` - ON. Any other value, or unset, is OFF.
+
+#### Default value
+
+Unset (OFF)
+
+### RUNAI_STREAMER_PARALLEL_HEADERS_THREADS
+
+How many threads read the headers with `RUNAI_STREAMER_PARALLEL_HEADERS=1`. Never more than the
+load has files.
+
+#### Values accepted
+
+Positive integer. Any other value is replaced by the default, with a warning.
+
+#### Default value
+
+16
+
 ### RUNAI_STREAMER_CHUNK_BYTESIZE
 
 Controls the maximum size of memory each OS thread reads from the file at once.
