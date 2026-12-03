@@ -515,32 +515,4 @@ TEST_F(Creation, Prepin_Is_Off_Unless_Set_To_One)
     EXPECT_TRUE(Config::prepin());
 }
 
-// Read on a reader's thread, so a value it cannot use falls back rather than throwing there.
-TEST_F(Creation, Prepin_Threads_Are_Bounded_And_Never_Throw)
-{
-    {
-        const utils::temp::UnsetEnv unset(std::string("RUNAI_STREAMER_PREPIN_THREADS"));
-        EXPECT_EQ(Config::prepin_threads(), Config::default_prepin_threads);
-    }
-
-    const std::string name("RUNAI_STREAMER_PREPIN_THREADS");
-    {
-        const utils::temp::Env env(name, 16UL);
-        EXPECT_EQ(Config::prepin_threads(), 16u);
-    }
-    {
-        const utils::temp::Env env(name, 0UL);
-        EXPECT_EQ(Config::prepin_threads(), 1u);
-    }
-    {
-        const utils::temp::Env env(name, 100000UL);
-        EXPECT_EQ(Config::prepin_threads(), Config::max_prepin_threads);
-    }
-    for (const char * malformed : { "abc", "-1", "4 " })
-    {
-        const utils::temp::Env env(name, malformed);
-        EXPECT_EQ(Config::prepin_threads(), Config::default_prepin_threads) << name << "=" << malformed;
-    }
-}
-
 }; // namespace runai::llm::streamer::impl

@@ -378,12 +378,12 @@ TEST_F(DeviceWriterClientTest, A_Slab_Never_Overshoots_The_Window)
 }
 
 // prefill() is a first touch too: it opens the device and builds the same pool take() would, and the
-// pins land on the pool's threads. The takes that follow find them ready.
+// pins land on the pool's thread. The takes that follow find them ready.
 TEST_F(DeviceWriterClientTest, Prefill_Builds_The_Pool_And_Pins_Ahead_Of_The_First_Take)
 {
     DeviceWriterClient client(_writer, geometry(4 * Buffer), 8);
 
-    ASSERT_EQ(client.prefill(common::Device::cuda(0), 8, 2), common::ResponseCode::Success);
+    ASSERT_EQ(client.prefill(common::Device::cuda(0), 8), common::ResponseCode::Success);
     EXPECT_EQ(client.devices(), 1u);
     ASSERT_TRUE(eventually([&]() { return client.buffers() == 8u; }));
 
@@ -405,17 +405,17 @@ TEST_F(DeviceWriterClientTest, Prefill_Of_An_Unopenable_Device_Is_Reported)
 
     DeviceWriterClient client(_writer, geometry(), 4);
 
-    EXPECT_EQ(client.prefill(common::Device::cuda(0), 4, 2), common::ResponseCode::InvalidDevice);
+    EXPECT_EQ(client.prefill(common::Device::cuda(0), 4), common::ResponseCode::InvalidDevice);
     EXPECT_EQ(client.buffers(), 0u);
 }
 
-// Dropping a client mid-prefill waits for the pins in flight and frees every one, as it frees a pool
+// Dropping a client mid-prefill waits for the pin in flight and frees every slab, as it frees a pool
 // that grew on demand.
 TEST_F(DeviceWriterClientTest, Dropping_The_Client_During_A_Prefill_Returns_Everything)
 {
     {
         DeviceWriterClient client(_writer, geometry(Buffer), 64);
-        ASSERT_EQ(client.prefill(common::Device::cuda(0), 64, 4), common::ResponseCode::Success);
+        ASSERT_EQ(client.prefill(common::Device::cuda(0), 64), common::ResponseCode::Success);
     }
 
     const auto device = _backend->opened(0);

@@ -88,8 +88,8 @@ class DeviceWriterClient
     common::ResponseCode take(common::Device device, StagingBuffer & out);
 
     // Opens `device` and builds the pool as take() would, then has the pool pin up to `buffers`
-    // buffers on `threads` threads of its own (StagingPool::prefill). Returns once they are started.
-    common::ResponseCode prefill(common::Device device, unsigned buffers, unsigned threads);
+    // buffers on a thread of its own (StagingPool::prefill). Returns once that thread is started.
+    common::ResponseCode prefill(common::Device device, unsigned buffers);
 
     // Copies `bytesize` bytes from `skip` bytes into `buffer` to `destination`, then takes the buffer
     // back once that copy has landed. Returns as soon as the copy is ENQUEUED.

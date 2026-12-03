@@ -157,8 +157,8 @@ Pins the staging buffers of a load into a GPU before its first data read.
 A read from a file system into a GPU goes through pinned host staging buffers. Without this
 setting, each asynchronous reader pins its buffers one at a time, as its reads need them, on the
 thread that submits those reads. Set to `1`, `SafetensorsStreamer` asks the readers to pin their
-buffers as the load starts, before it reads the safetensors headers. Helper threads pin them while
-the headers are read, so the first data reads find buffers ready.
+buffers as the load starts, before it reads the safetensors headers. One helper thread per reader
+pins them while the headers are read, so the first data reads find buffers ready.
 
 The readers pin no more than they would on demand: the same number of buffers at most, and no more
 than the load's files hold, so a small model pins only what it reads. Under distributed streaming
@@ -179,19 +179,6 @@ those buffers pinned, unused, until the streamer is closed.
 #### Default value
 
 Unset (OFF)
-
-### RUNAI_STREAMER_PREPIN_THREADS
-
-How many helper threads each reader pins its staging buffers on, with `RUNAI_STREAMER_PREPIN=1`.
-
-#### Values accepted
-
-Positive integer, at most 64. A larger value is capped, zero is read as one, and a value that is
-not a number is replaced by the default, with a warning.
-
-#### Default value
-
-4
 
 ### RUNAI_STREAMER_PARALLEL_HEADERS
 

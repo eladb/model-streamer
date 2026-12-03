@@ -97,7 +97,7 @@ class TestFileStreamerPrepin(unittest.TestCase):
 
     def test_the_library_takes_the_request(self):
         # The real binding and whichever library the suite runs with. A device the library cannot
-        # reach is not refused: the pins fail on its threads, and the reads pin on demand.
+        # reach is not refused: its prefill fails inside the library, and the reads pin on demand.
         with patch.object(file_streamer_module, "runai_prepin", wraps=libstreamer.runai_prepin) as binding, \
                 FileStreamer() as fs:
             self.assertTrue(fs.prepin([__file__], os.path.getsize(__file__), "cuda"))

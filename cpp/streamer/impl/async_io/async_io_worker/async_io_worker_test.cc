@@ -2692,7 +2692,7 @@ TEST(AsyncIoWorkerPrepin, A_Prefill_Of_Unknown_Size_Pins_The_Window)
 }
 
 // With no prefill workload, the first workload bound for a device starts one, sized by its own chunks.
-// Its reads wait for the pool's threads rather than pinning beside them.
+// Its reads wait for the pool's thread rather than pinning beside it.
 TEST(AsyncIoWorkerPrepin, The_First_Device_Workload_Starts_A_Prefill)
 {
     const utils::temp::Env prepin("RUNAI_STREAMER_PREPIN", "1");

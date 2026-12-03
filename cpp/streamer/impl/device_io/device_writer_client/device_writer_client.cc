@@ -129,7 +129,7 @@ common::ResponseCode DeviceWriterClient::take(common::Device device, StagingBuff
     return _pool->try_acquire(out);
 }
 
-common::ResponseCode DeviceWriterClient::prefill(common::Device device, unsigned buffers, unsigned threads)
+common::ResponseCode DeviceWriterClient::prefill(common::Device device, unsigned buffers)
 {
     const auto code = ready(device);
     if (code != common::ResponseCode::Success)
@@ -137,7 +137,7 @@ common::ResponseCode DeviceWriterClient::prefill(common::Device device, unsigned
         return code;
     }
 
-    _pool->prefill(buffers, threads);
+    _pool->prefill(buffers);
     return common::ResponseCode::Success;
 }
 

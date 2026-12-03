@@ -233,7 +233,7 @@ int runai_file_streamer_fs_readers_per_mount(
 // a CPU destination, which is never staged, and for object-storage URIs.
 //
 // Each asynchronous reader that will serve these files builds its engine now and pins up to its full
-// staging pool - what its queue depth needs - on threads of its own, so the pinning overlaps whatever
+// staging pool - what its queue depth needs - on a thread of its own, so the pinning overlaps whatever
 // the caller does next. No pool pins more than it would on demand. Call it after
 // RUNAI_STREAMER_PROCESS_GROUP_SIZE is set, since that divides the depth, and with the device the
 // submissions will name. When it pins, it settles the filesystem strategy as a first submission

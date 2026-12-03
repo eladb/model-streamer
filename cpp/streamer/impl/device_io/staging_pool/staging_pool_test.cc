@@ -684,23 +684,22 @@ struct ReleaseAllocs
 
 } // namespace
 
-// The pins happen on the pool's threads, which is the point: the thread that submits reads never
-// pays for them. Each of those threads binds the device first, since a context is per thread.
-TEST_F(StagingPoolTest, Prefill_Pins_On_Its_Own_Threads)
+// The pins happen on the pool's thread, which is the point: the thread that submits reads never
+// pays for them. That thread binds the device first, since a context is per thread.
+TEST_F(StagingPoolTest, Prefill_Pins_On_A_Thread_Of_Its_Own)
 {
     StagingPool pool(_mock, params(8));   // two slabs of four
 
-    pool.prefill(8, 2);
+    pool.prefill(8);
     ASSERT_TRUE(eventually([&]() { return !pool.prefilling(); }));
 
     EXPECT_EQ(pool.created(), 8u);
     EXPECT_EQ(_mock->host_allocs, 2u) << "one registration per slab, as on demand";
-    EXPECT_EQ(_mock->bind_calls, 2u) << "every pinning thread binds the device";
+    EXPECT_EQ(_mock->bind_calls, 1u) << "the pinning thread binds the device once";
 
-    for (const auto & thread : _mock->host_alloc_threads)
-    {
-        EXPECT_NE(thread, std::this_thread::get_id()) << "the consumer's thread pinned a slab";
-    }
+    ASSERT_EQ(_mock->host_alloc_threads.size(), 2u);
+    EXPECT_EQ(_mock->host_alloc_threads[0], _mock->host_alloc_threads[1]) << "pinned on two threads";
+    EXPECT_NE(_mock->host_alloc_threads[0], std::this_thread::get_id()) << "the consumer's thread pinned a slab";
 
     for (unsigned i = 0; i < 8; ++i)
     {
@@ -717,7 +716,7 @@ TEST_F(StagingPoolTest, Prefill_Stops_At_Its_Target)
 {
     StagingPool pool(_mock, params(16));
 
-    pool.prefill(5, 4);
+    pool.prefill(5);
     ASSERT_TRUE(eventually([&]() { return !pool.prefilling(); }));
 
     EXPECT_EQ(pool.created(), 5u);
@@ -736,28 +735,30 @@ TEST_F(StagingPoolTest, Prefill_Stops_At_The_Ceiling)
 {
     StagingPool pool(_mock, params(6));
 
-    pool.prefill(100, 4);
+    pool.prefill(100);
     ASSERT_TRUE(eventually([&]() { return !pool.prefilling(); }));
 
     EXPECT_EQ(pool.created(), 6u);
     EXPECT_EQ(_mock->peak_host_bytes, 6 * Buffer);
 }
 
-// While a prefill thread is pinning, a consumer that finds no free buffer reports none instead of
-// pinning a slab of its own - which is what keeps the memory pinned at once within the window.
+// While the prefill is pinning, a consumer that finds no free buffer reports none instead of pinning
+// a slab of its own - which is what keeps the memory pinned at once within the window. Only one pin
+// is ever in flight.
 TEST_F(StagingPoolTest, A_Consumer_Does_Not_Pin_While_A_Prefill_Is_Pinning)
 {
     StagingPool pool(_mock, params(4, Buffer));   // one buffer per slab
 
     _mock->hold_host_allocs();
     const ReleaseAllocs release{_mock};
-    pool.prefill(4, 2);
-    ASSERT_TRUE(eventually([&]() { return _mock->host_allocs_held == 2; }));
+    pool.prefill(4);
+    ASSERT_TRUE(eventually([&]() { return _mock->host_allocs_held == 1; }));
 
     StagingBuffer buffer;
     ASSERT_EQ(pool.try_acquire(buffer), common::ResponseCode::Success);
     EXPECT_FALSE(buffer.valid());
-    EXPECT_EQ(_mock->host_allocs_held, 2u) << "the consumer started a pin of its own";
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_EQ(_mock->host_allocs_held, 1u) << "a second pin started beside the prefill's";
 
     _mock->release_host_allocs();
     ASSERT_TRUE(eventually([&]() { return !pool.prefilling(); }));
@@ -769,14 +770,14 @@ TEST_F(StagingPoolTest, A_Consumer_Does_Not_Pin_While_A_Prefill_Is_Pinning)
     EXPECT_TRUE(buffer.valid());
 }
 
-// Consumer and prefill threads racing for the same pool still never pin more than the ceiling,
-// at any moment, and the consumer takes every buffer the prefill pinned.
+// A consumer racing the prefill for the same pool still never pins more than the ceiling, at any
+// moment, and takes every buffer the prefill pinned.
 TEST_F(StagingPoolTest, A_Racing_Consumer_Never_Takes_The_Pool_Past_Its_Ceiling)
 {
     constexpr unsigned Ceiling = 8;
     StagingPool pool(_mock, params(Ceiling, Buffer));
 
-    pool.prefill(Ceiling, 4);
+    pool.prefill(Ceiling);
 
     std::vector<StagingBuffer> held;
     while (held.size() < Ceiling)
@@ -812,7 +813,7 @@ TEST_F(StagingPoolTest, Acquire_Waits_For_A_Prefill_Slab)
 
     _mock->hold_host_allocs();
     const ReleaseAllocs release{_mock};
-    pool.prefill(2, 1);
+    pool.prefill(2);
     ASSERT_TRUE(eventually([&]() { return _mock->host_allocs_held == 1; }));
 
     std::atomic<bool> got{false};
@@ -844,7 +845,7 @@ TEST_F(StagingPoolTest, A_Failed_Prefill_Pin_Leaves_Pinning_On_Demand)
 
     StagingPool pool(_mock, params(4, Buffer));
 
-    pool.prefill(4, 1);
+    pool.prefill(4);
     ASSERT_TRUE(eventually([&]() { return !pool.prefilling(); }));
     EXPECT_EQ(pool.created(), 0u);
 
@@ -860,7 +861,7 @@ TEST_F(StagingPoolTest, A_Throwing_Prefill_Pin_Leaves_The_Pool_Usable)
 
     StagingPool pool(_mock, params(4, Buffer));
 
-    pool.prefill(4, 1);
+    pool.prefill(4);
     ASSERT_TRUE(eventually([&]() { return !pool.prefilling(); }));
 
     StagingBuffer buffer;
@@ -875,7 +876,7 @@ TEST_F(StagingPoolTest, A_Prefill_Thread_That_Cannot_Bind_Pins_Nothing)
 
     StagingPool pool(_mock, params(4, Buffer));
 
-    pool.prefill(4, 2);
+    pool.prefill(4);
     ASSERT_TRUE(eventually([&]() { return !pool.prefilling(); }));
     EXPECT_EQ(_mock->host_allocs, 0u);
 
@@ -888,8 +889,8 @@ TEST_F(StagingPoolTest, Only_The_First_Prefill_Runs)
 {
     StagingPool pool(_mock, params(8, Buffer));
 
-    pool.prefill(2, 1);
-    pool.prefill(8, 1);
+    pool.prefill(2);
+    pool.prefill(8);
     ASSERT_TRUE(eventually([&]() { return !pool.prefilling(); }));
 
     EXPECT_EQ(pool.created(), 2u);
@@ -902,7 +903,7 @@ TEST_F(StagingPoolTest, Stop_Ends_A_Prefill)
 
     _mock->hold_host_allocs();
     const ReleaseAllocs release{_mock};
-    pool.prefill(8, 1);
+    pool.prefill(8);
     ASSERT_TRUE(eventually([&]() { return _mock->host_allocs_held == 1; }));
 
     pool.stop();
@@ -920,7 +921,7 @@ TEST_F(StagingPoolTest, Teardown_Waits_For_A_Prefill_In_Progress)
 
     _mock->hold_host_allocs();
     const ReleaseAllocs release{_mock};
-    pool->prefill(4, 1);
+    pool->prefill(4);
     ASSERT_TRUE(eventually([&]() { return _mock->host_allocs_held == 1; }));
 
     std::thread releaser([&]()

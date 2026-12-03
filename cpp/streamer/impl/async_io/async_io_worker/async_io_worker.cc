@@ -309,8 +309,8 @@ void AsyncIoWorker::enqueue(Workload && workload)
         }
     }
 
-    // Started before pump() stages a chunk of this workload, so the pool's own threads do the pinning
-    // its first reads would otherwise do here, one slab at a time.
+    // Started before pump() stages a chunk of this workload, so the pool's own thread does the pinning
+    // its first reads would otherwise do here.
     if (_prepin && !_prefill_started && reads_through_staging(workload.device()))
     {
         size_t chunks = 0;
@@ -1298,7 +1298,7 @@ void AsyncIoWorker::start_prefill(common::Device device, size_t reads)
     const unsigned ceiling = _engine->depth() + _copy_depth;
     const unsigned buffers = reads == 0 ? ceiling : static_cast<unsigned>(std::min<size_t>(reads, ceiling));
 
-    const auto code = _device_out->prefill(device, buffers, Config::prepin_threads());
+    const auto code = _device_out->prefill(device, buffers);
     if (code != common::ResponseCode::Success)
     {
         // Nothing is pinned ahead, and the first read opens the device itself and reports this there.

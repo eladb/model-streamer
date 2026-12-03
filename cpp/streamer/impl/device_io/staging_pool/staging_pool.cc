@@ -47,18 +47,15 @@ StagingPool::StagingPool(std::shared_ptr<device::Device> device, Params params) 
 // this memory. The slabs are freed by their owners.
 StagingPool::~StagingPool()
 {
-    // Before anything is freed: a prefill thread finishing its pin still publishes into _slabs.
-    if (!_prefill_threads.empty())
+    // Before anything is freed: the prefill thread finishing its pin still publishes into _slabs.
+    if (_prefill_thread.joinable())
     {
         {
             const std::lock_guard<std::mutex> guard(_mutex);
             _stopped = true;
         }
 
-        for (auto & thread : _prefill_threads)
-        {
-            thread.join();
-        }
+        _prefill_thread.join();
     }
 
     // A slab a retired buffer came from is released from its owner rather than freed: an enqueued copy
@@ -208,10 +205,10 @@ void StagingPool::publish(device::OwnedPinned slab, size_t bytesize, unsigned pe
 
 bool StagingPool::prefill_pending() const
 {
-    return _reserved > 0 || (_prefill_left > 0 && _prefill_running > 0);
+    return _reserved > 0 || _prefill_left > 0;
 }
 
-void StagingPool::prefill(unsigned buffers, unsigned threads)
+void StagingPool::prefill(unsigned buffers)
 {
     const std::lock_guard<std::mutex> guard(_mutex);
 
@@ -228,42 +225,19 @@ void StagingPool::prefill(unsigned buffers, unsigned threads)
     }
     _prefill_left = target - static_cast<unsigned>(_buffers.size()) - _reserved;
 
-    size_t bytesize = 0;
-    const unsigned per_slab = plan_slab(bytesize, _prefill_left);
-    if (per_slab == 0)
-    {
-        _prefill_left = 0;
-        return;
-    }
-
-    // No more threads than slabs, so none starts only to find nothing left to plan.
-    const unsigned slabs = (_prefill_left + per_slab - 1) / per_slab;
-    const unsigned wanted = std::max(1u, std::min(threads, slabs));
-
     _prefill_started = std::chrono::steady_clock::now();
     LOG(DEBUG) << "[RunAI Streamer] prepin start: pinning " << _prefill_left << " staging buffers of "
                << utils::logging::human_readable_size(_params.buffer_bytesize) << " ("
                << utils::logging::human_readable_size(static_cast<size_t>(_prefill_left) * _params.buffer_bytesize)
-               << ") on " << wanted << " thread(s), pool at " << _buffers.size() << " of "
-               << _params.max_buffers;
+               << "), pool at " << _buffers.size() << " of " << _params.max_buffers;
 
-    for (unsigned i = 0; i < wanted; ++i)
+    try
     {
-        try
-        {
-            _prefill_threads.emplace_back([this]() { prefill_slabs(); });
-            ++_prefill_running;
-        }
-        catch (const std::exception & e)
-        {
-            LOG(WARNING) << "[RunAI Streamer] prepin started " << _prefill_running << " of "
-                         << wanted << " threads: " << e.what();
-            break;
-        }
+        _prefill_thread = std::thread([this]() { prefill_slabs(); });
     }
-
-    if (_prefill_running == 0)
+    catch (const std::exception & e)
     {
+        LOG(WARNING) << "[RunAI Streamer] prepin cannot start its thread: " << e.what();
         _prefill_left = 0;
     }
 }
@@ -271,7 +245,7 @@ void StagingPool::prefill(unsigned buffers, unsigned threads)
 void StagingPool::prefill_slabs()
 {
     auto code = common::ResponseCode::Success;
-    unsigned held = 0;   // reserved by this thread and not yet given back
+    unsigned held = 0;   // reserved and not yet given back
 
     // Nothing may escape a thread's body, and a throwing driver call is what the mock models.
     try
@@ -285,15 +259,9 @@ void StagingPool::prefill_slabs()
             {
                 const std::lock_guard<std::mutex> guard(_mutex);
 
-                if (_stopped || _prefill_left == 0)
-                {
-                    break;
-                }
-
-                held = plan_slab(bytesize, _prefill_left);
+                held = _stopped ? 0 : plan_slab(bytesize, _prefill_left);
                 if (held == 0)
                 {
-                    _prefill_left = 0;
                     break;
                 }
 
@@ -315,12 +283,6 @@ void StagingPool::prefill_slabs()
                 {
                     publish(device::OwnedPinned(base, device::PinnedDeleter{_device}), bytesize, per_slab);
                 }
-                else
-                {
-                    // What is still missing is pinned on demand, which meets this error where a read
-                    // can report it.
-                    _prefill_left = 0;
-                }
             }
 
             _ready.notify_all();
@@ -332,11 +294,14 @@ void StagingPool::prefill_slabs()
 
         const std::lock_guard<std::mutex> guard(_mutex);
         _reserved -= held;
-        _prefill_left = 0;
     }
 
     {
         const std::lock_guard<std::mutex> guard(_mutex);
+
+        // From here consumers pin whatever is still missing on demand, and meet a failed pin where a
+        // read can report it.
+        _prefill_left = 0;
 
         if (code != common::ResponseCode::Success)
         {
@@ -344,18 +309,13 @@ void StagingPool::prefill_slabs()
                          << " staging pool is pinned on demand";
         }
 
-        if (--_prefill_running == 0)
-        {
-            _prefill_left = 0;
-
-            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - _prefill_started);
-            LOG(DEBUG) << "[RunAI Streamer] prepin end: staging pool at " << _buffers.size() << " of "
-                       << _params.max_buffers << " buffers ("
-                       << utils::logging::human_readable_size(_buffers.size() * _params.buffer_bytesize)
-                       << " pinned, " << _slabs.size() << " registrations) after " << elapsed.count()
-                       << " ms";
-        }
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - _prefill_started);
+        LOG(DEBUG) << "[RunAI Streamer] prepin end: staging pool at " << _buffers.size() << " of "
+                   << _params.max_buffers << " buffers ("
+                   << utils::logging::human_readable_size(_buffers.size() * _params.buffer_bytesize)
+                   << " pinned, " << _slabs.size() << " registrations) after " << elapsed.count()
+                   << " ms";
     }
 
     _ready.notify_all();
@@ -577,7 +537,7 @@ unsigned StagingPool::slabs() const
 bool StagingPool::prefilling() const
 {
     const std::lock_guard<std::mutex> guard(_mutex);
-    return _prefill_running > 0;
+    return prefill_pending();
 }
 
 } // namespace runai::llm::streamer::impl

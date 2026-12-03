@@ -342,8 +342,8 @@ class FileStreamer:
 
             started = timer()
             taken = runai_prepin(self.streamer, local, bytesize, support.api_type, ordinal)
-            # The pins themselves start and end on the library's threads, which log "prepin start"
-            # and "prepin end" per reader.
+            # The pins themselves start and end inside the library, which logs "prepin start" and
+            # "prepin end" per reader.
             logger.debug(
                 f"[RunAI Streamer] prepin request returned at "
                 f"{datetime.now().isoformat(sep=' ', timespec='milliseconds')} after "
