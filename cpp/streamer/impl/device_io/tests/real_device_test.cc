@@ -116,10 +116,10 @@ class RealDevice : public ::testing::Test
 
 } // namespace
 
-// Both pinned modes, end to end through the device interface: pin, allocate, copy, wait, verify.
+// Every pinned mode, end to end through the device interface: pin, allocate, copy, wait, verify.
 TEST_F(RealDevice, Pinned_Memory_Copies_To_The_Device)
 {
-    for (const char * mode : { "allocate", "register" })
+    for (const char * mode : { "allocate", "register", "prefault" })
     {
         utils::temp::Env pinned(std::string("RUNAI_STREAMER_PINNED_MEMORY_MODE"), std::string(mode));
 

@@ -7,8 +7,14 @@
 
 #include <gtest/gtest.h>
 
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 #include "utils/temp/env/env.h"
 
@@ -29,6 +35,8 @@ struct Recorded
     static inline void *    registered_ptr = nullptr;
     static inline size_t    registered_bytes = 0;
     static inline unsigned  registered_flags = 0;
+    static inline unsigned  register_calls = 0;
+    static inline bool      resident_at_register = false;
     static inline unsigned  unregister_calls = 0;
     static inline unsigned  free_host_calls = 0;
     static inline unsigned  stream_flags = 0;
@@ -43,9 +51,10 @@ struct Recorded
     static void reset()
     {
         current_context = nullptr;
-        retain_calls = release_calls = unregister_calls = free_host_calls = 0;
+        retain_calls = release_calls = register_calls = unregister_calls = free_host_calls = 0;
         requested_bytes = registered_bytes = 0;
         registered_ptr = nullptr;
+        resident_at_register = false;
         registered_flags = stream_flags = event_flags = 0;
         register_result = query_result = copy_result = retain_result = CUDA_SUCCESS;
     }
@@ -77,8 +86,21 @@ CUresult stub_host_alloc(void ** ptr, size_t bytesize, unsigned int)
 
 CUresult stub_free_host(void * ptr) { ++Recorded::free_host_calls; std::free(ptr); return CUDA_SUCCESS; }
 
+bool resident(void * ptr, size_t bytesize)
+{
+    const size_t page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+    std::vector<unsigned char> pages((bytesize + page - 1) / page);
+    if (::mincore(ptr, bytesize, pages.data()) != 0)
+    {
+        return false;
+    }
+    return std::all_of(pages.begin(), pages.end(), [](unsigned char state) { return (state & 1) != 0; });
+}
+
 CUresult stub_register(void * ptr, size_t bytesize, unsigned int flags)
 {
+    ++Recorded::register_calls;
+    Recorded::resident_at_register = resident(ptr, bytesize);
     Recorded::registered_ptr = ptr;
     Recorded::registered_bytes = bytesize;
     Recorded::registered_flags = flags;
@@ -195,6 +217,65 @@ TEST_F(CudaDeviceTest, Register_Failure_Returns_No_Pointer)
     EXPECT_EQ(device.host_alloc(4096, &ptr), common::ResponseCode::DeviceOutOfMemory);
     EXPECT_EQ(ptr, nullptr);
     EXPECT_EQ(Recorded::unregister_calls, 0u);
+}
+
+// Every page is resident before the driver is called, the start is on a huge-page boundary, and
+// the registration is portable as in Register mode.
+TEST_F(CudaDeviceTest, Prefault_Mode_Registers_Memory_It_Has_Faulted_In)
+{
+    CudaDevice device(_lib, 0, the_context, PinnedMode::Prefault);
+
+    const size_t page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+    constexpr size_t Bytes = (3ul << 20) + 5;
+
+    void * ptr = nullptr;
+    ASSERT_EQ(device.host_alloc(Bytes, &ptr), common::ResponseCode::Success);
+    ASSERT_NE(ptr, nullptr);
+
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(ptr) % (2ul << 20), 0u);
+    EXPECT_EQ(Recorded::registered_ptr, ptr);
+    EXPECT_EQ(Recorded::registered_bytes, (Bytes + page - 1) / page * page);
+    EXPECT_EQ(Recorded::registered_flags & CU_MEMHOSTREGISTER_PORTABLE, CU_MEMHOSTREGISTER_PORTABLE);
+    EXPECT_TRUE(Recorded::resident_at_register);
+    EXPECT_EQ(Recorded::requested_bytes, 0u);       // cuMemHostAlloc was not asked
+
+    static_cast<char *>(ptr)[0] = 1;
+    static_cast<char *>(ptr)[Bytes - 1] = 1;
+
+    ASSERT_EQ(device.host_free(ptr), common::ResponseCode::Success);
+    EXPECT_EQ(Recorded::unregister_calls, 1u);
+    EXPECT_EQ(Recorded::free_host_calls, 0u);
+}
+
+// A failed registration gives its memory back and allocates instead, and later buffers go straight
+// to the allocation. Each pointer is freed the way it was obtained.
+TEST_F(CudaDeviceTest, Prefault_Mode_Allocates_Once_A_Registration_Fails)
+{
+    CudaDevice device(_lib, 0, the_context, PinnedMode::Prefault);
+
+    void * registered = nullptr;
+    ASSERT_EQ(device.host_alloc(4096, &registered), common::ResponseCode::Success);
+
+    Recorded::register_result = CUDA_ERROR_NOT_SUPPORTED;
+
+    void * first = nullptr;
+    ASSERT_EQ(device.host_alloc(8192, &first), common::ResponseCode::Success);
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(Recorded::requested_bytes, 8192u);
+
+    void * second = nullptr;
+    ASSERT_EQ(device.host_alloc(4096, &second), common::ResponseCode::Success);
+    ASSERT_NE(second, nullptr);
+    EXPECT_EQ(Recorded::register_calls, 2u);
+
+    EXPECT_EQ(device.host_free(first), common::ResponseCode::Success);
+    EXPECT_EQ(device.host_free(second), common::ResponseCode::Success);
+    EXPECT_EQ(Recorded::free_host_calls, 2u);
+    EXPECT_EQ(Recorded::unregister_calls, 0u);
+
+    EXPECT_EQ(device.host_free(registered), common::ResponseCode::Success);
+    EXPECT_EQ(Recorded::unregister_calls, 1u);
+    EXPECT_EQ(Recorded::free_host_calls, 2u);
 }
 
 TEST_F(CudaDeviceTest, Streams_Do_Not_Synchronise_With_The_Callers_Default_Stream)
@@ -320,6 +401,7 @@ TEST(Backend, Is_The_Same_Instance_Every_Time)
 TEST(PinnedMode, Read_From_The_Environment)
 {
     const std::string variable = "RUNAI_STREAMER_PINNED_MEMORY_MODE";
+    utils::temp::UnsetEnv no_prepin(std::string("RUNAI_STREAMER_PREPIN"));
 
     {
         utils::temp::UnsetEnv unset(variable);
@@ -330,12 +412,36 @@ TEST(PinnedMode, Read_From_The_Environment)
         EXPECT_EQ(pinned_mode(), PinnedMode::Register);
     }
     {
+        utils::temp::Env env(variable, "prefault");
+        EXPECT_EQ(pinned_mode(), PinnedMode::Prefault);
+    }
+    {
         utils::temp::Env env(variable, "allocate");
         EXPECT_EQ(pinned_mode(), PinnedMode::Allocate);
     }
     // An unreadable value must not silently change how memory is obtained.
     {
         utils::temp::Env env(variable, "nonsense");
+        EXPECT_EQ(pinned_mode(), PinnedMode::Allocate);
+    }
+}
+
+// RUNAI_STREAMER_PREPIN=1 changes the default only, and any other value leaves it as it was.
+TEST(PinnedMode, Prepin_Makes_Prefault_The_Default)
+{
+    const std::string variable = "RUNAI_STREAMER_PINNED_MEMORY_MODE";
+    const std::string prepin = "RUNAI_STREAMER_PREPIN";
+    utils::temp::UnsetEnv unset(variable);
+
+    {
+        utils::temp::Env on(prepin, "1");
+        EXPECT_EQ(pinned_mode(), PinnedMode::Prefault);
+
+        utils::temp::Env chosen(variable, "allocate");
+        EXPECT_EQ(pinned_mode(), PinnedMode::Allocate);
+    }
+    {
+        utils::temp::Env off(prepin, "0");
         EXPECT_EQ(pinned_mode(), PinnedMode::Allocate);
     }
 }
