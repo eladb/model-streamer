@@ -157,16 +157,24 @@ Pins the first staging buffers of a load into a GPU before its first data read.
 A read from a file system into a GPU goes through pinned host staging buffers. Without this
 setting, each asynchronous reader pins its buffers one at a time, as its reads need them, on the
 thread that submits those reads. Set to `1`, `SafetensorsStreamer` asks the readers to pin their
-first buffers once it has read the safetensors headers, before it sets up distributed streaming and
+buffers once it has read the safetensors headers, before it sets up distributed streaming and
 reads the data. One helper thread per reader pins them meanwhile, so the first data reads find
 buffers ready. It waits 1 ms between buffers, so the process's other CUDA calls are not held up
 behind the whole fill.
 
-Each reader pins at most [RUNAI_STREAMER_PREPIN_BUFFERS](#runai_streamer_prepin_buffers) buffers
-this way, never more than it would on demand, and no more than the load's files hold, so a small
-model pins only what it reads. The rest are pinned on demand, as without this setting. Under
-distributed streaming each rank asks for its share of the files. The buffers are released when the
-streamer is closed, as they are without this setting.
+It also changes how every staging buffer is pinned, including those pinned on demand. Each is
+mapped on a huge-page boundary, faulted in, and then registered with the CUDA driver (`cuMemHostRegister`),
+rather than allocated by the driver (`cuMemHostAlloc`). The driver call then only pins pages that
+already exist, so other CUDA calls of the process wait less behind it. If a registration fails,
+that buffer and every later one are allocated by the driver as without this setting.
+`RUNAI_STREAMER_PINNED_MEMORY_MODE=allocate` keeps the driver allocation.
+
+Each reader pins its whole window this way, at most
+[RUNAI_STREAMER_PREPIN_BUFFERS](#runai_streamer_prepin_buffers) buffers if that is set, never more
+than it would on demand, and no more than the load's files hold, so a small model pins only what
+it reads. The rest are pinned on demand, as without this setting. Under distributed streaming each
+rank asks for its share of the files. The buffers are released when the streamer is closed, as
+they are without this setting.
 
 Nothing is pinned for reads into host memory, from object storage, with `sync_buffered`, or for a
 load filtered with `tensor_names`, which pin on demand as before.
@@ -187,7 +195,8 @@ Unset (OFF)
 
 The most staging buffers each reader pins ahead of its reads when
 [RUNAI_STREAMER_PREPIN](#runai_streamer_prepin) is `1`. Read only then. A buffer holds one read
-chunk, so with 32 MiB chunks the default pins up to 512 MiB per reader.
+chunk; unset, a reader pins its whole window, which is its queue depth plus its copy depth in
+buffers.
 
 #### Values accepted
 
@@ -195,7 +204,7 @@ Positive integer value. `0` is read as `1`.
 
 #### Default value
 
-16
+Unset (the whole window)
 
 ### RUNAI_STREAMER_CHUNK_BYTESIZE
 

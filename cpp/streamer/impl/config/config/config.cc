@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <limits>
 #include <string>
 
 #include "posix_io/alignment/alignment.h"
@@ -150,7 +151,7 @@ bool Config::prepin()
 
 unsigned Config::prepin_buffers()
 {
-    return utils::getenv_positive<unsigned>("RUNAI_STREAMER_PREPIN_BUFFERS", default_prepin_buffers);
+    return utils::getenv_positive<unsigned>("RUNAI_STREAMER_PREPIN_BUFFERS", std::numeric_limits<unsigned>::max());
 }
 
 unsigned Config::to_concurrency(unsigned long value, const char * source)
