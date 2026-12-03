@@ -44,6 +44,9 @@ struct Workload
 
         // Sizes the engine, as a batch's config would.
         std::shared_ptr<const Config> config;
+
+        // Held until this workload's pins are done; Streamer::prepin_wait waits for the last copy to drop.
+        std::shared_ptr<void> until_pinned;
     };
     std::optional<Prefill> prefill;
 

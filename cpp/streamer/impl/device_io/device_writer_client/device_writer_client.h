@@ -89,7 +89,9 @@ class DeviceWriterClient
 
     // Opens `device` and builds the pool as take() would, then has the pool pin up to `buffers`
     // buffers on a thread of its own (StagingPool::prefill). Returns once that thread is started.
-    common::ResponseCode prefill(common::Device device, unsigned buffers);
+    // `until_pinned` is dropped once those pins are done, or at once when the device cannot open.
+    common::ResponseCode prefill(common::Device device, unsigned buffers,
+                                 std::shared_ptr<void> until_pinned = nullptr);
 
     // Copies `bytesize` bytes from `skip` bytes into `buffer` to `destination`, then takes the buffer
     // back once that copy has landed. Returns as soon as the copy is ENQUEUED.

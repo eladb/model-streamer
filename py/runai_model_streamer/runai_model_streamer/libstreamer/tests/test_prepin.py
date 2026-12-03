@@ -13,9 +13,11 @@ from runai_model_streamer.libstreamer import (
 from runai_model_streamer.libstreamer.libstreamer import (
     FILE_ACCESS_ERROR_CODE,
     SUCCESS_ERROR_CODE,
+    TIMED_OUT_ERROR_CODE,
     prepin_enabled,
     runai_end,
     runai_prepin,
+    runai_prepin_wait,
     runai_start,
 )
 
@@ -64,6 +66,37 @@ class TestPrepinBinding(unittest.TestCase):
                 environment = {} if value is None else {"RUNAI_STREAMER_PREPIN": value}
                 with patch.dict(os.environ, environment, clear=True):
                     self.assertEqual(prepin_enabled(), expected)
+
+
+class TestPrepinWaitBinding(unittest.TestCase):
+    def setUp(self):
+        self.streamer = runai_start()
+        self.addCleanup(runai_end, self.streamer)
+
+    def test_nothing_pinning_is_done_at_once(self):
+        self.assertTrue(runai_prepin_wait(self.streamer, 1000))
+        self.assertTrue(runai_prepin(self.streamer, [__file__], os.path.getsize(__file__),
+                                     RUNAI_FILE_STREAMER_DEVICE_CUDA))
+        self.assertTrue(runai_prepin_wait(self.streamer, 1000))
+
+    def test_the_two_answers_and_anything_else(self):
+        for code, expected in ((SUCCESS_ERROR_CODE, True), (TIMED_OUT_ERROR_CODE, False),
+                               (FILE_ACCESS_ERROR_CODE, None)):
+            with self.subTest(code=code):
+                with patch.object(dll, "fn_runai_prepin_wait", MagicMock(return_value=code)):
+                    self.assertIs(runai_prepin_wait(self.streamer, 10), expected)
+
+    def test_a_library_without_the_call_cannot_say(self):
+        with patch.object(dll, "fn_runai_prepin_wait", None):
+            self.assertIsNone(runai_prepin_wait(self.streamer, 10))
+
+    def test_the_bound_is_never_0_which_the_library_reads_as_none(self):
+        call = MagicMock(return_value=SUCCESS_ERROR_CODE)
+        with patch.object(dll, "fn_runai_prepin_wait", call):
+            runai_prepin_wait(self.streamer, 0)
+            runai_prepin_wait(self.streamer, 1 << 40)
+        bounds = [args.args[1].value for args in call.call_args_list]
+        self.assertEqual(bounds, [1, (1 << 32) - 1])
 
 
 if __name__ == "__main__":

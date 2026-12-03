@@ -334,6 +334,24 @@ def runai_prepin(streamer, paths: List[str], bytesize: int, device_type: int, de
     return True
 
 
+def runai_prepin_wait(streamer, timeout_ms: int) -> Optional[bool]:
+    """Waits up to timeout_ms for the pins the last runai_prepin started to finish
+    (runai_file_streamer_prepin_wait). Safe from a thread other than the one reading responses, but
+    only while the streamer is alive.
+
+    True once they are done, False if the time ran out, and None where the library cannot say: one
+    that predates the call, or a code other than the two it answers."""
+    if dll.fn_runai_prepin_wait is None:
+        return None
+    error_code = dll.fn_runai_prepin_wait(streamer, ctypes.c_uint(max(1, min(int(timeout_ms), UINT32_LIMIT - 1))))
+    if error_code == SUCCESS_ERROR_CODE:
+        return True
+    if error_code == TIMED_OUT_ERROR_CODE:
+        return False
+    log.debug("[RunAI Streamer] prepin wait failed: %s", runai_response_str(error_code))
+    return None
+
+
 def runai_probe_direct_block_size(streamer, paths: List[str]) -> int:
     """The block destinations must be laid out at for these paths, so reads can use O_DIRECT.
 

@@ -17,6 +17,7 @@ from runai_model_streamer.libstreamer.libstreamer import (
     runai_list_files,
     prepin_enabled,
     runai_prepin,
+    runai_prepin_wait,
 )
 from runai_model_streamer.libstreamer import RUNAI_FILE_STREAMER_DEVICE_CPU
 from runai_model_streamer.file_streamer.yield_order import UnorderedYield, yield_order_for
@@ -344,6 +345,21 @@ class FileStreamer:
         except Exception:
             logger.debug("[RunAI Streamer] prepin skipped", exc_info=True)
             return False
+
+    def prepin_wait(self, timeout: float) -> Optional[bool]:
+        """Waits at most `timeout` seconds for the pins the last prepin started. True once they are
+        done, False when the time ran out, None when nothing can say: outside the context, or a
+        library without the call. Never raises.
+
+        May run on another thread than the one streaming, but must return before this context exits:
+        the wait holds the library handle that __exit__ ends."""
+        if self.streamer is None:
+            return None
+        try:
+            return runai_prepin_wait(self.streamer, int(timeout * 1000))
+        except Exception:
+            logger.debug("[RunAI Streamer] prepin wait failed", exc_info=True)
+            return None
 
     def stream_files(
             self,

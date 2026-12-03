@@ -15,6 +15,7 @@
 #include <vector>
 #include <chrono>
 #include <set>
+#include <thread>
 
 #include "common/response_code/response_code.h"
 #include "common/submission/submission_id.h"
@@ -1071,6 +1072,77 @@ TEST(Prepin, Enabled_Leaves_The_Requests_That_Follow_Unchanged)
     unsigned file_index = 0;
     unsigned index = 0;
     EXPECT_EQ(next_response(streamer, &file_index, &index), success);
+    EXPECT_EQ(std::memcmp(buffer.data(), data.data(), bytesize), 0);
+
+    runai_file_streamer_end(streamer);
+}
+
+// With no prepin pinning, the wait answers at once, and a null streamer is refused.
+TEST(Prepin, Wait_Answers_At_Once_When_Nothing_Is_Pinning)
+{
+    utils::temp::UnsetEnv prepin(std::string("RUNAI_STREAMER_PREPIN"));
+    const int success = static_cast<int>(common::ResponseCode::Success);
+
+    EXPECT_EQ(runai_file_streamer_prepin_wait(nullptr, 1),
+              static_cast<int>(common::ResponseCode::InvalidParameterError));
+
+    void * streamer = nullptr;
+    ASSERT_EQ(runai_file_streamer_start(&streamer), success);
+    EXPECT_EQ(runai_file_streamer_prepin_wait(streamer, 1), success) << "no prepin was made";
+
+    utils::temp::File file(utils::random::buffer(128));
+    const char * path = file.path.c_str();
+    RunaiFileStreamerDevice device;
+    device.type = RUNAI_FILE_STREAMER_DEVICE_CUDA;
+    device.id = 0;
+    ASSERT_EQ(runai_file_streamer_prepin(streamer, &path, 1, 128, device), success);
+    EXPECT_EQ(runai_file_streamer_prepin_wait(streamer, 1), success) << "a prepin that is off pins nothing";
+
+    runai_file_streamer_end(streamer);
+}
+
+// Enabled, the wait returns once the readers the prepin reached are done - here, where they cannot
+// pin, once they give up - and well inside its bound. Asked from another thread, as a caller that
+// overlaps it with its own submissions does.
+TEST(Prepin, Wait_Returns_Once_The_Readers_Are_Done)
+{
+    utils::temp::Env prepin(std::string("RUNAI_STREAMER_PREPIN"), "1");
+    const int success = static_cast<int>(common::ResponseCode::Success);
+
+    void * streamer = nullptr;
+    ASSERT_EQ(runai_file_streamer_start(&streamer), success);
+
+    const size_t bytesize = 1 << 20;
+    auto data = utils::random::buffer(bytesize);
+    utils::temp::File file(data);
+    const char * path = file.path.c_str();
+
+    RunaiFileStreamerDevice device;
+    device.type = RUNAI_FILE_STREAMER_DEVICE_CUDA;
+    device.id = 0;
+    ASSERT_EQ(runai_file_streamer_prepin(streamer, &path, 1, bytesize, device), success);
+
+    int waited = -1;
+    std::thread waiter([&]() { waited = runai_file_streamer_prepin_wait(streamer, 30000); });
+
+    std::vector<char> buffer(bytesize);
+    unsigned num_ranges = 1;
+    size_t offset = 0;
+    size_t size = bytesize;
+    void * dst = buffer.data();
+    SubmissionId submission_id = 0;
+    const int requested = runai_file_streamer_request(streamer, &submission_id, 1, &path, &num_ranges, &offset,
+                                                      &size, &dst, RunaiFileStreamerDevice{});
+    EXPECT_EQ(requested, success);
+    if (requested == success)
+    {
+        unsigned file_index = 0;
+        unsigned index = 0;
+        EXPECT_EQ(next_response(streamer, &file_index, &index), success);
+    }
+
+    waiter.join();
+    EXPECT_EQ(waited, success);
     EXPECT_EQ(std::memcmp(buffer.data(), data.data(), bytesize), 0);
 
     runai_file_streamer_end(streamer);

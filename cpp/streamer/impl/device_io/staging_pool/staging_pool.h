@@ -124,9 +124,10 @@ class StagingPool
     // pins a slab while a prefill is pending: it takes a free buffer or reports none. So the pool
     // never holds more pinned memory, even for a moment, than it would without this.
     //
-    // Called by the consumer, and once: a later call does nothing. The thread stops at stop(), at the
-    // first failed pin, or once the target is met; the destructor joins it.
-    void prefill(unsigned buffers);
+    // Called by the consumer, and once: a later call pins nothing more. The thread stops at stop(), at
+    // the first failed pin, or once the target is met; the destructor joins it.
+    // `until_pinned`, from any call, is held while a prefill is pending and dropped when it ends.
+    void prefill(unsigned buffers, std::shared_ptr<void> until_pinned = nullptr);
     static constexpr std::chrono::milliseconds prefill_pause{1};
 
     // Hand a buffer back once its copy has landed. The StreamWaiter calls this.
@@ -189,6 +190,10 @@ class StagingPool
     // Cut `per_slab` buffers out of a pinned slab and make them free. CALLER HOLDS THE LOCK.
     void publish(device::OwnedPinned slab, size_t bytesize, unsigned per_slab);
 
+    // Sets the target and starts the prefill thread, unless the pool already holds it. CALLER HOLDS
+    // THE LOCK.
+    void start_prefill(unsigned buffers);
+
     // The prefill thread: plan a slab under the lock, pin it without, publish it, repeat.
     void prefill_slabs();
 
@@ -249,6 +254,9 @@ class StagingPool
     unsigned _prefill_left = 0;
     bool _prefill_requested = false;
     std::chrono::steady_clock::time_point _prefill_started;
+
+    // Dropped OUTSIDE the lock: a token's destructor runs its owner's code.
+    std::vector<std::shared_ptr<void>> _until_pinned;
 
     // Joined by the destructor before any slab is freed: it may still publish one.
     std::thread _prefill_thread;

@@ -928,6 +928,94 @@ TEST_F(StagingPoolTest, Stop_Ends_A_Prefill)
     EXPECT_EQ(_mock->host_allocs, 1u);
 }
 
+// The token is how a caller learns the pins are done without polling the pool: it is held while the
+// prefill pins and dropped as it ends.
+TEST_F(StagingPoolTest, A_Prefill_Holds_Its_Token_Until_Its_Pins_Are_Done)
+{
+    StagingPool pool(_mock, params(4, Buffer));
+
+    _mock->hold_host_allocs();
+    const ReleaseAllocs release{_mock};
+    auto token = std::make_shared<int>(0);
+    const std::weak_ptr<int> watch = token;
+    pool.prefill(4, std::move(token));
+    ASSERT_TRUE(eventually([&]() { return _mock->host_allocs_held == 1; }));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_FALSE(watch.expired()) << "dropped while the prefill was still pinning";
+
+    _mock->release_host_allocs();
+    ASSERT_TRUE(eventually([&]() { return watch.expired(); }));
+    EXPECT_FALSE(pool.prefilling());
+    EXPECT_EQ(pool.created(), 4u) << "the token was dropped before the last pin";
+}
+
+// Nothing to wait for - the pool already holds the target - so the token goes back at once.
+TEST_F(StagingPoolTest, A_Prefill_With_Nothing_To_Pin_Drops_Its_Token_At_Once)
+{
+    StagingPool pool(_mock, params(2, Buffer));
+    StagingBuffer first;
+    StagingBuffer second;
+    ASSERT_EQ(pool.try_acquire(first), common::ResponseCode::Success);
+    ASSERT_EQ(pool.try_acquire(second), common::ResponseCode::Success);
+
+    auto token = std::make_shared<int>(0);
+    const std::weak_ptr<int> watch = token;
+    pool.prefill(2, std::move(token));
+    EXPECT_TRUE(watch.expired());
+    EXPECT_FALSE(pool.prefilling());
+
+    pool.release(first);
+    pool.release(second);
+}
+
+// A second caller pins nothing more, and is told when the prefill already running ends.
+TEST_F(StagingPoolTest, A_Later_Prefill_Is_Told_When_The_Running_One_Ends)
+{
+    StagingPool pool(_mock, params(8, Buffer));
+
+    _mock->hold_host_allocs();
+    const ReleaseAllocs release{_mock};
+    auto first = std::make_shared<int>(1);
+    auto second = std::make_shared<int>(2);
+    const std::weak_ptr<int> first_watch = first;
+    const std::weak_ptr<int> second_watch = second;
+    pool.prefill(3, std::move(first));
+    ASSERT_TRUE(eventually([&]() { return _mock->host_allocs_held == 1; }));
+    pool.prefill(8, std::move(second));
+    EXPECT_FALSE(second_watch.expired()) << "dropped while the running prefill still pinned";
+
+    _mock->release_host_allocs();
+    ASSERT_TRUE(eventually([&]() { return first_watch.expired() && second_watch.expired(); }));
+    EXPECT_EQ(pool.created(), 3u) << "the second call pinned past the first one's target";
+
+    auto late = std::make_shared<int>(3);
+    const std::weak_ptr<int> late_watch = late;
+    pool.prefill(8, std::move(late));
+    EXPECT_TRUE(late_watch.expired()) << "a call after the prefill ended waited for nothing";
+}
+
+TEST_F(StagingPoolTest, Stop_Drops_The_Tokens_Of_The_Prefill_It_Ends)
+{
+    StagingPool pool(_mock, params(8, Buffer));
+
+    _mock->hold_host_allocs();
+    const ReleaseAllocs release{_mock};
+    auto token = std::make_shared<int>(0);
+    const std::weak_ptr<int> watch = token;
+    pool.prefill(8, std::move(token));
+    ASSERT_TRUE(eventually([&]() { return _mock->host_allocs_held == 1; }));
+
+    pool.stop();
+    _mock->release_host_allocs();
+    ASSERT_TRUE(eventually([&]() { return watch.expired(); }));
+
+    auto after = std::make_shared<int>(0);
+    const std::weak_ptr<int> after_watch = after;
+    pool.prefill(8, std::move(after));
+    EXPECT_TRUE(after_watch.expired()) << "a stopped pool held a token for a prefill that cannot run";
+}
+
 // The destructor waits for a pin in progress before it frees anything, and then frees that slab
 // with the rest - the same teardown as a pool that grew on demand.
 TEST_F(StagingPoolTest, Teardown_Waits_For_A_Prefill_In_Progress)

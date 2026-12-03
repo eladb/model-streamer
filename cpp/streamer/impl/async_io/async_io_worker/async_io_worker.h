@@ -261,8 +261,9 @@ class AsyncIoWorker : public utils::CapacityWorker<Workload, QueuedChunk>
 
     // Has the staging pool pin, for reads bound for `device`, as many buffers as `reads` reads can use
     // at once - never more than the pool's ceiling, which 0 also means. Once per worker, and only
-    // with RUNAI_STREAMER_PREPIN=1.
-    void start_prefill(common::Device device, size_t reads);
+    // with RUNAI_STREAMER_PREPIN=1; a later call only hands `until_pinned` to the prefill already
+    // running. `until_pinned` is dropped once the pins are done, or at once when nothing pins.
+    void start_prefill(common::Device device, size_t reads, std::shared_ptr<void> until_pinned = nullptr);
 
     // Issue the copy for a landed chunk. Its tasks are answered from complete_copy() instead, once the
     // bytes are actually on the device. False when the copy could not be enqueued at all, and the

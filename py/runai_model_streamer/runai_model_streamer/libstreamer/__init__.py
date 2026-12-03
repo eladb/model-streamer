@@ -131,6 +131,11 @@ class LibstreamerDLLWrapper:
             ]
             self.fn_runai_prepin.restype = ctypes.c_int
 
+        self.fn_runai_prepin_wait = getattr(self.lib, "runai_file_streamer_prepin_wait", None)
+        if self.fn_runai_prepin_wait is not None:
+            self.fn_runai_prepin_wait.argtypes = [t_streamer, ctypes.c_uint]
+            self.fn_runai_prepin_wait.restype = ctypes.c_int
+
         RunaiFileListCallback = ctypes.CFUNCTYPE(
             None,                # return void
             ctypes.c_char_p,     # path

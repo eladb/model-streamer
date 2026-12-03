@@ -450,6 +450,28 @@ int runai_file_streamer_prepin(
     return static_cast<int>(common::ResponseCode::UnknownError);
 }
 
+int runai_file_streamer_prepin_wait(void * streamer, unsigned timeout_ms)
+{
+    try
+    {
+        auto s = static_cast<impl::Streamer *>(streamer);
+        if (s == nullptr)
+        {
+            return static_cast<int>(common::ResponseCode::InvalidParameterError);
+        }
+
+        return static_cast<int>(s->prepin_wait(timeout_ms));
+    }
+    catch (const common::Exception & e)
+    {
+        return static_cast<int>(e.error());
+    }
+    catch (...)
+    {
+    }
+    return static_cast<int>(common::ResponseCode::UnknownError);
+}
+
 const char * runai_file_streamer_response_str(int response_code)
 {
     try

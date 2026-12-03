@@ -13,6 +13,7 @@
 #include <fnmatch.h>
 
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -584,6 +585,18 @@ common::ResponseCode Streamer::prepin(const std::vector<std::string> & paths, si
                                        { return _config->registers_buffers(fs_type); },
                                        _config->fs_direct_async);
 
+    // prepin_wait waits for the last copy to drop; this one drops on return, so a prepin that reaches no reader is done.
+    auto progress = std::make_shared<PrepinProgress>();
+    std::shared_ptr<void> until_pinned(new char, [progress](char * marker)
+        {
+            delete marker;
+            progress->finish();
+        });
+    {
+        const std::lock_guard<std::mutex> guard(_prepin_mutex);
+        _prepin = progress;
+    }
+
     // The same reader count push_async builds per mount, so each reader is asked once. The ThreadPool
     // hands a workload to whichever reader is free, so with several a reader can take two and leave
     // one to pin on demand.
@@ -605,7 +618,7 @@ common::ResponseCode Streamer::prepin(const std::vector<std::string> & paths, si
         {
             Workload workload;
             workload.direct_block = groups.blocks[group];
-            workload.prefill = Workload::Prefill{ device, share, _config };
+            workload.prefill = Workload::Prefill{ device, share, _config, until_pinned };
 
             _pools.push_async(groups.devices[group], groups.blocks[group], groups.depths[group],
                               groups.registers[group], groups.async_direct[group], std::move(workload));
@@ -617,6 +630,41 @@ common::ResponseCode Streamer::prepin(const std::vector<std::string> & paths, si
                << ", " << request.size() << " file(s), "
                << (bytesize == 0 ? std::string("no bound") : "at most " + std::to_string(bytesize) + " bytes");
     return common::ResponseCode::Success;
+}
+
+common::ResponseCode Streamer::prepin_wait(unsigned timeout_ms)
+{
+    std::shared_ptr<PrepinProgress> progress;
+    {
+        const std::lock_guard<std::mutex> guard(_prepin_mutex);
+        progress = _prepin;
+    }
+
+    if (progress == nullptr || progress->wait(timeout_ms))
+    {
+        return common::ResponseCode::Success;
+    }
+    return common::ResponseCode::TimedOut;
+}
+
+void Streamer::PrepinProgress::finish()
+{
+    {
+        const std::lock_guard<std::mutex> guard(_mutex);
+        _done = true;
+    }
+    _ended.notify_all();
+}
+
+bool Streamer::PrepinProgress::wait(unsigned timeout_ms)
+{
+    std::unique_lock<std::mutex> lock(_mutex);
+    if (timeout_ms == 0)
+    {
+        _ended.wait(lock, [this]() { return _done; });
+        return true;
+    }
+    return _ended.wait_for(lock, std::chrono::milliseconds(timeout_ms), [this]() { return _done; });
 }
 
 void Streamer::drain_undispatched(SubmissionId submission_id, std::vector<Workload> & workloads, size_t from)

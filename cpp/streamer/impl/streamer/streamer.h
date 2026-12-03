@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -95,6 +96,12 @@ struct Streamer
     //
     // Resolves the filesystem strategy, as the first submission would.
     common::ResponseCode prepin(const std::vector<std::string> & paths, size_t bytesize, common::Device device);
+
+    // Waits until every reader the last prepin reached has finished pinning, at most timeout_ms
+    // (0 = indefinitely). Success at once when no prepin is pinning; TimedOut on expiry.
+    //
+    // MAY RUN ON ANOTHER THREAD than the one submitting, and touches nothing that thread does.
+    common::ResponseCode prepin_wait(unsigned timeout_ms);
 
     // Set the filesystem strategy candidates. Set-once, and rejected once resolution has happened -
     common::ResponseCode set_fs_strategy(const std::string & candidates);
@@ -254,6 +261,23 @@ struct Streamer
 
     // per-submission bookkeeping (id allocation + completion + throughput); owns its own mutex
     SubmissionsMgr _submissions;
+
+    // Shared with the token each reader holds, so it outlives this streamer while a reader does.
+    class PrepinProgress
+    {
+     public:
+        void finish();
+        bool wait(unsigned timeout_ms);
+
+     private:
+        std::mutex _mutex;
+        std::condition_variable _ended;
+        bool _done = false;
+    };
+
+    // The last prepin's progress, under a lock of its own because prepin_wait may run on another thread.
+    std::mutex _prepin_mutex;
+    std::shared_ptr<PrepinProgress> _prepin;
 };
 
 }; // namespace runai::llm::streamer::impl

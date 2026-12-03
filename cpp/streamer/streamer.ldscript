@@ -62,4 +62,5 @@ RUNAI_FILE_STREAMER_1.0 {
 RUNAI_FILE_STREAMER_1.1 {
     global:
         runai_file_streamer_prepin;
+        runai_file_streamer_prepin_wait;
 } RUNAI_FILE_STREAMER_1.0;

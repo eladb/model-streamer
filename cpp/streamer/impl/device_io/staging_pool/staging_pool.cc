@@ -208,16 +208,24 @@ bool StagingPool::prefill_pending() const
     return _reserved > 0 || _prefill_left > 0;
 }
 
-void StagingPool::prefill(unsigned buffers)
+void StagingPool::prefill(unsigned buffers, std::shared_ptr<void> until_pinned)
 {
     const std::lock_guard<std::mutex> guard(_mutex);
 
-    if (_prefill_requested || _stopped)
+    if (!_prefill_requested && !_stopped)
     {
-        return;
+        _prefill_requested = true;
+        start_prefill(buffers);
     }
-    _prefill_requested = true;
 
+    if (until_pinned != nullptr && prefill_pending())
+    {
+        _until_pinned.push_back(std::move(until_pinned));
+    }
+}
+
+void StagingPool::start_prefill(unsigned buffers)
+{
     const unsigned target = std::min(buffers, _params.max_buffers);
     if (target <= _buffers.size() + _reserved)
     {
@@ -303,12 +311,14 @@ void StagingPool::prefill_slabs()
         _reserved -= held;
     }
 
+    std::vector<std::shared_ptr<void>> until_pinned;
     {
         const std::lock_guard<std::mutex> guard(_mutex);
 
         // From here consumers pin whatever is still missing on demand, and meet a failed pin where a
         // read can report it.
         _prefill_left = 0;
+        until_pinned.swap(_until_pinned);
 
         if (code != common::ResponseCode::Success)
         {
@@ -326,6 +336,7 @@ void StagingPool::prefill_slabs()
     }
 
     _ready.notify_all();
+    until_pinned.clear();
 }
 
 common::ResponseCode StagingPool::barren() const

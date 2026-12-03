@@ -102,5 +102,26 @@ class TestFileStreamerPrepin(unittest.TestCase):
         binding.assert_called_once()
 
 
+class TestFileStreamerPrepinWait(unittest.TestCase):
+    def test_outside_the_context_nothing_can_say(self):
+        self.assertIsNone(FileStreamer().prepin_wait(1.0))
+
+    def test_the_bound_reaches_the_library_in_milliseconds(self):
+        with patch.object(file_streamer_module, "runai_prepin_wait", return_value=False) as wait, \
+                FileStreamer() as fs:
+            self.assertFalse(fs.prepin_wait(2.5))
+            handle = fs.streamer
+        wait.assert_called_once_with(handle, 2500)
+
+    def test_never_raises(self):
+        with patch.object(file_streamer_module, "runai_prepin_wait", side_effect=RuntimeError("gone")), \
+                FileStreamer() as fs:
+            self.assertIsNone(fs.prepin_wait(1.0))
+
+    def test_the_library_answers_once_nothing_is_pinning(self):
+        with FileStreamer() as fs:
+            self.assertTrue(fs.prepin_wait(5.0))
+
+
 if __name__ == "__main__":
     unittest.main()

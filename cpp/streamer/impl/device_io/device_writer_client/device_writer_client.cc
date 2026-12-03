@@ -129,7 +129,8 @@ common::ResponseCode DeviceWriterClient::take(common::Device device, StagingBuff
     return _pool->try_acquire(out);
 }
 
-common::ResponseCode DeviceWriterClient::prefill(common::Device device, unsigned buffers)
+common::ResponseCode DeviceWriterClient::prefill(common::Device device, unsigned buffers,
+                                                 std::shared_ptr<void> until_pinned)
 {
     const auto code = ready(device);
     if (code != common::ResponseCode::Success)
@@ -137,7 +138,7 @@ common::ResponseCode DeviceWriterClient::prefill(common::Device device, unsigned
         return code;
     }
 
-    _pool->prefill(buffers);
+    _pool->prefill(buffers, std::move(until_pinned));
     return common::ResponseCode::Success;
 }
 

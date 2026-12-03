@@ -251,6 +251,18 @@ int runai_file_streamer_prepin(
     RunaiFileStreamerDevice device
 );
 
+// Wait until the readers the last runai_file_streamer_prepin reached have finished pinning, for at
+// most timeout_ms (0 waits without a bound). It may be called from another thread than the one that
+// submits and reads responses, but not after runai_file_streamer_end.
+//
+// ret is Success once nothing that prepin asked for is still pinning - at once when it asked for
+// nothing, or when no prepin was made - TimedOut when timeout_ms elapses first, or
+// InvalidParameterError for a null streamer.
+int runai_file_streamer_prepin_wait(
+    void *   streamer,
+    unsigned timeout_ms
+);
+
 // List files at the given object storage prefix.
 //
 // streamer is a handle from runai_file_streamer_start; listing reuses its object-storage clients, backend handle and

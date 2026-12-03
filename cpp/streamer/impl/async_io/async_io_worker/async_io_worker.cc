@@ -302,7 +302,8 @@ void AsyncIoWorker::enqueue(Workload && workload)
     {
         const size_t chunk = _settings->chunk_bytesize();
         const size_t bytesize = workload.prefill->bytesize;
-        start_prefill(workload.prefill->device, bytesize == 0 ? 0 : (bytesize + chunk - 1) / chunk);
+        start_prefill(workload.prefill->device, bytesize == 0 ? 0 : (bytesize + chunk - 1) / chunk,
+                      std::move(workload.prefill->until_pinned));
 
         if (workload.batches().empty())
         {
@@ -1288,10 +1289,20 @@ AsyncIoWorker::Staged AsyncIoWorker::stage_into_device_buffer(posix_io::RequestI
     return Staged::Yes;
 }
 
-void AsyncIoWorker::start_prefill(common::Device device, size_t reads)
+void AsyncIoWorker::start_prefill(common::Device device, size_t reads, std::shared_ptr<void> until_pinned)
 {
-    if (!_prepin || _prefill_started || _device_out == nullptr || !reads_through_staging(device))
+    if (!_prepin || _device_out == nullptr || !reads_through_staging(device))
     {
+        return;
+    }
+
+    if (_prefill_started)
+    {
+        // The pool runs one prefill, so this one waits on it rather than asking for a second.
+        if (until_pinned != nullptr)
+        {
+            _device_out->prefill(device, 0, std::move(until_pinned));
+        }
         return;
     }
     _prefill_started = true;
@@ -1299,7 +1310,7 @@ void AsyncIoWorker::start_prefill(common::Device device, size_t reads)
     const unsigned ceiling = std::min(_engine->depth() + _copy_depth, _prepin_buffers);
     const unsigned buffers = reads == 0 ? ceiling : static_cast<unsigned>(std::min<size_t>(reads, ceiling));
 
-    const auto code = _device_out->prefill(device, buffers);
+    const auto code = _device_out->prefill(device, buffers, std::move(until_pinned));
     if (code != common::ResponseCode::Success)
     {
         // Nothing is pinned ahead, and the first read opens the device itself and reports this there.

@@ -2672,6 +2672,54 @@ TEST(AsyncIoWorkerPrepin, A_Prefill_Is_Capped_By_What_The_Request_Reads)
     EXPECT_EQ(driver.worker.staging_buffers(), 2u);
 }
 
+// The workload's token is what Streamer::prepin_wait waits on: the worker hands it to the pool, which
+// drops it once its pins are done. A second prefill pins nothing more and is told when the first ends.
+TEST(AsyncIoWorkerPrepin, A_Prefill_Drops_Its_Token_Once_Its_Pins_Are_Done)
+{
+    const utils::temp::Env prepin("RUNAI_STREAMER_PREPIN", "1");
+
+    auto mock = std::make_shared<device::MockBackend>();
+    Fixture fixture({ ChunkSize, ChunkSize, ChunkSize });
+    DeviceDriver driver(mock, 8);
+
+    auto first = prefill_workload(fixture, common::Device::cuda(0), 3 * ChunkSize);
+    auto second = prefill_workload(fixture, common::Device::cuda(0), 3 * ChunkSize);
+    auto first_token = std::make_shared<int>(1);
+    auto second_token = std::make_shared<int>(2);
+    const std::weak_ptr<int> first_watch = first_token;
+    const std::weak_ptr<int> second_watch = second_token;
+    first.prefill->until_pinned = std::move(first_token);
+    second.prefill->until_pinned = std::move(second_token);
+
+    driver.execute(std::move(first));
+    driver.execute(std::move(second));
+
+    for (unsigned i = 0; i < 5000 && !(first_watch.expired() && second_watch.expired()); ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(first_watch.expired());
+    EXPECT_TRUE(second_watch.expired());
+    EXPECT_EQ(driver.worker.staging_buffers(), 3u) << "dropped before the pins were done, or pinned twice";
+}
+
+TEST(AsyncIoWorkerPrepin, Without_Prepin_A_Prefill_Drops_Its_Token_At_Once)
+{
+    const utils::temp::UnsetEnv prepin("RUNAI_STREAMER_PREPIN");
+
+    auto mock = std::make_shared<device::MockBackend>();
+    Fixture fixture({ ChunkSize });
+    DeviceDriver driver(mock);
+
+    auto workload = prefill_workload(fixture, common::Device::cuda(0), ChunkSize);
+    auto token = std::make_shared<int>(0);
+    const std::weak_ptr<int> watch = token;
+    workload.prefill->until_pinned = std::move(token);
+
+    driver.execute(std::move(workload));
+    EXPECT_TRUE(watch.expired());
+}
+
 // Without a size the prefill pins the window, which is what a request that fills it pins anyway.
 TEST(AsyncIoWorkerPrepin, A_Prefill_Of_Unknown_Size_Pins_The_Window)
 {

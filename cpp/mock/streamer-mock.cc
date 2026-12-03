@@ -389,6 +389,18 @@ extern "C" int runai_file_streamer_prepin(void * streamer, const char ** paths, 
     return static_cast<int>(runai::llm::streamer::common::ResponseCode::Success);
 }
 
+extern "C" int runai_file_streamer_prepin_wait(void * streamer, unsigned timeout_ms)
+{
+    (void)timeout_ms;
+
+    if (streamer == nullptr)
+    {
+        return static_cast<int>(runai::llm::streamer::common::ResponseCode::InvalidParameterError);
+    }
+
+    return static_cast<int>(runai::llm::streamer::common::ResponseCode::Success);
+}
+
 extern "C" const char * runai_file_streamer_response_str(int response_code)
 {
     return 0;
