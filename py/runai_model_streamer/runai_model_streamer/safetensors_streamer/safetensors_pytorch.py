@@ -6,9 +6,17 @@ import os
 import torch
 import struct
 import json
-from typing import List, Tuple, Optional, Any
+import logging
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from timeit import default_timer as timer
+from typing import Dict, List, Tuple, Optional, Any
+from humanize import naturalsize
 from runai_model_streamer.distributed_streamer.distributed_streamer import (DistributedStreamer, FileChunks)
+from runai_model_streamer.file_streamer.file_streamer import reads_object_storage
 from runai_model_streamer.s3_utils.s3_utils import S3Credentials, is_s3_path, is_gs_path, is_azure_path
+
+logger = logging.getLogger(__name__)
 
 SAFETENSORS_DATA_OFFSETS_KEY = "data_offsets"
 SAFETENSORS_NAME_KEY = "name"
@@ -20,6 +28,10 @@ SAFETENSORS_HEADER_BUFFER_SIZE = 8
 MAX_HEADER_SIZE = 100 * 1024 * 1024 
 
 LITTLE_ENDIAN_LONG_LONG_STRUCT_FORMAT = "<Q"
+
+RUNAI_STREAMER_PARALLEL_HEADERS_ENV_VAR_NAME = "RUNAI_STREAMER_PARALLEL_HEADERS"
+RUNAI_STREAMER_PARALLEL_HEADERS_THREADS_ENV_VAR_NAME = "RUNAI_STREAMER_PARALLEL_HEADERS_THREADS"
+DEFAULT_PARALLEL_HEADERS_THREADS = 16
 
 def get_safetensors_dtype_map() -> dict:
     safetensors_to_torch_dtype = {
@@ -112,6 +124,91 @@ def _validate_physical_length(path: str, expected_total_bytes: int, actual_bytes
         )
 
 
+def parallel_headers_enabled() -> bool:
+    return os.environ.get(RUNAI_STREAMER_PARALLEL_HEADERS_ENV_VAR_NAME) == "1"
+
+
+def parallel_headers_threads() -> int:
+    value = os.environ.get(RUNAI_STREAMER_PARALLEL_HEADERS_THREADS_ENV_VAR_NAME)
+    if value is None:
+        return DEFAULT_PARALLEL_HEADERS_THREADS
+    try:
+        threads = int(value)
+    except ValueError:
+        threads = 0
+    if threads < 1:
+        logger.warning(
+            f"[RunAI Streamer] {RUNAI_STREAMER_PARALLEL_HEADERS_THREADS_ENV_VAR_NAME}={value!r} is not a "
+            f"positive integer; reading headers on {DEFAULT_PARALLEL_HEADERS_THREADS} threads"
+        )
+        return DEFAULT_PARALLEL_HEADERS_THREADS
+    return threads
+
+
+def _now() -> str:
+    return datetime.now().isoformat(sep=" ", timespec="milliseconds")
+
+
+def _pread_exactly(fd: int, bytesize: int, offset: int) -> bytes:
+    parts = []
+    while bytesize > 0:
+        part = os.pread(fd, bytesize, offset)
+        if not part:
+            raise ValueError(f"end of file at offset {offset}")
+        parts.append(part)
+        offset += len(part)
+        bytesize -= len(part)
+    return b"".join(parts)
+
+
+def _read_header(path: str) -> Tuple[int, Any]:
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        prefix = _pread_exactly(fd, SAFETENSORS_HEADER_BUFFER_SIZE, 0)
+        size = struct.unpack(LITTLE_ENDIAN_LONG_LONG_STRUCT_FORMAT, prefix)[0]
+        if size > MAX_HEADER_SIZE:
+            raise ValueError(f"header size {size} exceeds {MAX_HEADER_SIZE} bytes")
+        body = _pread_exactly(fd, size, SAFETENSORS_HEADER_BUFFER_SIZE)
+    finally:
+        os.close(fd)
+    return size, json.loads(body.decode("utf-8"))
+
+
+def _read_headers_in_parallel(filenames: List[str]) -> Optional[Tuple[Dict[int, int], Dict[int, Any]]]:
+    """RUNAI_STREAMER_PARALLEL_HEADERS=1: the header sizes and headers of local files, read in one pass
+    of plain preads over a thread pool rather than in two passes through the streamer.
+
+    None when the pass is off, when any file is on object storage, or when any header cannot be read
+    or parsed. The streamer's passes then read every header again, so a bad file raises exactly what
+    it raises without this pass."""
+    if not parallel_headers_enabled() or not filenames:
+        return None
+    if any(reads_object_storage(path) for path in filenames):
+        return None
+
+    threads = min(parallel_headers_threads(), len(filenames))
+    logger.debug(f"[RunAI Streamer] header pass start at {_now()}: {len(filenames)} file(s), parallel on {threads} thread(s)")
+    started = timer()
+    try:
+        with ThreadPoolExecutor(max_workers=threads, thread_name_prefix="runai-headers") as pool:
+            headers = list(pool.map(_read_header, filenames))
+    except Exception:
+        logger.debug(
+            f"[RunAI Streamer] header pass end at {_now()} after {(timer() - started) * 1000:.1f} ms: "
+            f"a header could not be read in parallel, so the streamer reads them all",
+            exc_info=True,
+        )
+        return None
+
+    total = sum(SAFETENSORS_HEADER_BUFFER_SIZE + size for size, _ in headers)
+    logger.debug(
+        f"[RunAI Streamer] header pass end at {_now()} after {(timer() - started) * 1000:.1f} ms: "
+        f"{len(headers)} header(s), {naturalsize(total, binary=True)}, parallel"
+    )
+    return ({i: size for i, (size, _) in enumerate(headers)},
+            {i: blob for i, (_, blob) in enumerate(headers)})
+
+
 class SafetensorsMetadata:
     def __init__(self, blob: Any, offset: int) -> None:
         self.offset = offset
@@ -167,6 +264,18 @@ class SafetensorsMetadata:
 
     @staticmethod
     def from_files(fs: DistributedStreamer, filenames: List[str], s3_credentials: Optional[S3Credentials], discover_ranks: bool = True) -> List[SafetensorsMetadata]:
+        # The parallel pass reads nothing through `fs`, so the data pass is its first read, and that
+        # discovers the local ranks before it builds a reader.
+        parallel = _read_headers_in_parallel(filenames)
+        if parallel is not None:
+            return SafetensorsMetadata._from_headers(filenames, *parallel)
+
+        # Only with the parallel pass on, so a load without it logs what it always has.
+        logs_pass = parallel_headers_enabled()
+        if logs_pass:
+            logger.debug(f"[RunAI Streamer] header pass start at {_now()}: {len(filenames)} file(s), through the streamer")
+            started = timer()
+
         # a distributed load discovers in its first read, because that read fixes the queue depth of the CPP layer
         # 1. Read the first 8 bytes (The Header Size)
         # ring_buffers=1: this sweep is one 8-byte range per file, and at the default depth the ring
@@ -214,6 +323,15 @@ class SafetensorsMetadata:
             if isinstance(e, ValueError): raise e
             raise ValueError(f"Streamer failed to read header body (likely truncated file): {str(e)}")
 
+        if logs_pass:
+            logger.debug(
+                f"[RunAI Streamer] header pass end at {_now()} after {(timer() - started) * 1000:.1f} ms: "
+                f"{len(metadatas)} header(s), through the streamer"
+            )
+        return SafetensorsMetadata._from_headers(filenames, header_sizes, metadatas)
+
+    @staticmethod
+    def _from_headers(filenames: List[str], header_sizes: Dict[int, int], metadatas: Dict[int, Any]) -> List[SafetensorsMetadata]:
         results = []
         for i in range(len(filenames)):
             smeta = SafetensorsMetadata(metadatas[i], header_sizes[i] + SAFETENSORS_HEADER_BUFFER_SIZE)
