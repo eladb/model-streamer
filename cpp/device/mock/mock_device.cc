@@ -60,6 +60,7 @@ common::ResponseCode MockDevice::host_alloc(size_t bytesize, void ** ptr)
     ++host_allocs;
     host_alloc_sizes.push_back(bytesize);
     host_alloc_threads.push_back(std::this_thread::get_id());
+    host_alloc_times.push_back(std::chrono::steady_clock::now());
 
     if (throw_host_alloc_at != 0 && host_allocs == throw_host_alloc_at)
     {

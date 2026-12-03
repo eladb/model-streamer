@@ -710,6 +710,21 @@ TEST_F(StagingPoolTest, Prefill_Pins_On_A_Thread_Of_Its_Own)
     EXPECT_EQ(_mock->host_allocs, 2u) << "a prefilled buffer was pinned again on demand";
 }
 
+TEST_F(StagingPoolTest, Prefill_Pauses_Between_Pins)
+{
+    StagingPool pool(_mock, params(3, Buffer));   // one buffer per slab
+
+    pool.prefill(3);
+    ASSERT_TRUE(eventually([&]() { return !pool.prefilling(); }));
+
+    ASSERT_EQ(_mock->host_alloc_times.size(), 3u);
+    for (size_t i = 1; i < 3; ++i)
+    {
+        EXPECT_GE(_mock->host_alloc_times[i] - _mock->host_alloc_times[i - 1], StagingPool::prefill_pause)
+            << "pin " << i << " followed the one before it at once";
+    }
+}
+
 // A caller with less to read asks for fewer, and the pool pins only that. The rest of the window is
 // still there to grow into on demand.
 TEST_F(StagingPoolTest, Prefill_Stops_At_Its_Target)

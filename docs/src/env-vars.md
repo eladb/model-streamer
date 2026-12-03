@@ -158,7 +158,8 @@ A read from a file system into a GPU goes through pinned host staging buffers. W
 setting, each asynchronous reader pins its buffers one at a time, as its reads need them, on the
 thread that submits those reads. Set to `1`, `SafetensorsStreamer` asks the readers to pin their
 buffers as the load starts, before it reads the safetensors headers. One helper thread per reader
-pins them while the headers are read, so the first data reads find buffers ready.
+pins them while the headers are read, so the first data reads find buffers ready. It waits 1 ms
+between buffers, so the process's other CUDA calls are not held up behind the whole fill.
 
 The readers pin no more than they would on demand: the same number of buffers at most, and no more
 than the load's files hold, so a small model pins only what it reads. Under distributed streaming

@@ -272,6 +272,7 @@ void StagingPool::prefill_slabs()
             void * base = nullptr;
             code = _device->host_alloc(bytesize, &base);
 
+            bool more = false;
             {
                 const std::lock_guard<std::mutex> guard(_mutex);
 
@@ -282,10 +283,16 @@ void StagingPool::prefill_slabs()
                 if (code == common::ResponseCode::Success)
                 {
                     publish(device::OwnedPinned(base, device::PinnedDeleter{_device}), bytesize, per_slab);
+                    more = _prefill_left > 0 && !_stopped;
                 }
             }
 
             _ready.notify_all();
+
+            if (more)
+            {
+                std::this_thread::sleep_for(prefill_pause);
+            }
         }
     }
     catch (...)

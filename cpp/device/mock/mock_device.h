@@ -6,6 +6,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <map>
@@ -75,8 +76,10 @@ class MockDevice : public Device
     std::vector<size_t> host_alloc_sizes;   // in order, so slab sizing is checkable
     std::vector<void *> live_host;          // allocated and not yet freed
 
-    // Which thread made each host_alloc, in order. Read only once the callers are quiet.
+    // Which thread made each host_alloc, and when it got past the hold, in order. Read only once the
+    // callers are quiet.
     std::vector<std::thread::id> host_alloc_threads;
+    std::vector<std::chrono::steady_clock::time_point> host_alloc_times;
 
     // Bytes allocated by host_alloc and not yet freed, and the most there ever were at once.
     std::atomic<size_t> live_host_bytes{0};

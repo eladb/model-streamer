@@ -117,6 +117,8 @@ class StagingPool
     // device, and returns at once. Never past the ceiling.
     //
     // ONE thread: the driver serialises pinning within a process, so more threads pin no faster.
+    // It waits prefill_pause between pins: the process's other CUDA calls may queue on the lock a pin
+    // holds, and a thread that takes it again at once can keep them waiting until the prefill ends.
     //
     // The slab being pinned counts against the ceiling from the moment it is planned, and no consumer
     // pins a slab while a prefill is pending: it takes a free buffer or reports none. So the pool
@@ -125,6 +127,7 @@ class StagingPool
     // Called by the consumer, and once: a later call does nothing. The thread stops at stop(), at the
     // first failed pin, or once the target is met; the destructor joins it.
     void prefill(unsigned buffers);
+    static constexpr std::chrono::milliseconds prefill_pause{1};
 
     // Hand a buffer back once its copy has landed. The StreamWaiter calls this.
     void release(const StagingBuffer & buffer);
