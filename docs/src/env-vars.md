@@ -180,41 +180,6 @@ those buffers pinned, unused, until the streamer is closed.
 
 Unset (OFF)
 
-### RUNAI_STREAMER_PARALLEL_HEADERS
-
-Reads the safetensors headers of a load in one parallel pass.
-
-Without this setting the headers are read through the streamer in two passes, one for the 8-byte
-header sizes and one for the headers. Set to `1`, `SafetensorsStreamer` reads the header size and
-the header of every file in a single pass of plain reads on a thread pool, and parses and validates
-them exactly as before.
-
-Only for files on a local or network file system. A load with any file on object storage reads its
-headers through the streamer. So does a load in which any header cannot be read or parsed in
-parallel; the streamer then reads every header again, and a damaged file fails with the same error
-it does without this setting.
-
-#### Values accepted
-
-`1` - ON. Any other value, or unset, is OFF.
-
-#### Default value
-
-Unset (OFF)
-
-### RUNAI_STREAMER_PARALLEL_HEADERS_THREADS
-
-How many threads read the headers with `RUNAI_STREAMER_PARALLEL_HEADERS=1`. Never more than the
-load has files.
-
-#### Values accepted
-
-Positive integer. Any other value is replaced by the default, with a warning.
-
-#### Default value
-
-16
-
 ### RUNAI_STREAMER_CHUNK_BYTESIZE
 
 Controls the maximum size of memory each OS thread reads from the file at once.
