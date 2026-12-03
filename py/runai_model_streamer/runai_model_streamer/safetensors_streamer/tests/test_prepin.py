@@ -43,6 +43,16 @@ class TestSafetensorsPrepin(unittest.TestCase):
         prepare.start()
         self.addCleanup(prepare.stop)
 
+        original_stream = DistributedStreamer.stream_files
+
+        def streaming(streamer, *args, **kwargs):
+            self.order.append("stream")
+            return original_stream(streamer, *args, **kwargs)
+
+        stream = patch.object(DistributedStreamer, "stream_files", streaming)
+        stream.start()
+        self.addCleanup(stream.stop)
+
         prepin = patch.object(DistributedStreamer, "prepin", autospec=True,
                               side_effect=lambda *args, **kwargs: self.order.append("prepin") or True)
         self.prepin = prepin.start()
@@ -74,11 +84,13 @@ class TestSafetensorsPrepin(unittest.TestCase):
                 self.assertSameTensors(self.stream(self.paths), self.expected())
         self.prepin.assert_not_called()
 
-    def test_asks_before_the_headers_for_the_size_of_the_files(self):
+    def test_asks_after_the_headers_and_before_the_data_for_the_size_of_the_files(self):
         os.environ[PREPIN] = "1"
         self.assertSameTensors(self.stream(self.paths, device="cpu"), self.expected())
 
-        self.assertEqual(self.order, ["prepin", "headers"])
+        self.assertEqual(self.order[0], "headers")
+        self.assertEqual(self.order[-2:], ["prepin", "stream"])
+        self.assertEqual(self.order.count("prepin"), 1)
         _, paths, bytesize, device, is_distributed = self.prepin.call_args.args
         self.assertEqual(paths, self.paths)
         self.assertEqual(bytesize, sum(os.path.getsize(path) for path in self.paths))
