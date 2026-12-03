@@ -15,6 +15,8 @@ from runai_model_streamer.libstreamer.libstreamer import (
     runai_response,
     runai_response_str,
     runai_list_files,
+    prepin_enabled,
+    runai_prepin,
 )
 from runai_model_streamer.libstreamer import RUNAI_FILE_STREAMER_DEVICE_CPU
 from runai_model_streamer.file_streamer.yield_order import UnorderedYield, yield_order_for
@@ -44,8 +46,10 @@ from runai_model_streamer.s3_utils.s3_utils import (
 )
 
 import torch
+from datetime import datetime
 from functools import partial
 from humanize import naturalsize
+from timeit import default_timer as timer
 
 import logging
 
@@ -304,6 +308,50 @@ class FileStreamer:
             if owns_streamer:
                 runai_end(streamer)
         return results
+
+    def prepin(self, paths: List[str], bytesize: int,
+               device: Optional[Union[str, torch.device]]) -> bool:
+        """With RUNAI_STREAMER_PREPIN=1, has the library start pinning the staging buffers its readers
+        will read `paths` through into `device`, and returns without waiting for the pins - so they
+        overlap whatever runs before the stream that reads `paths`.
+
+        Inside the context only, before that stream and after anything that sets
+        RUNAI_STREAMER_PROCESS_GROUP_SIZE: the readers are built here, and that divides their depth.
+        `bytesize` bounds what the stream will read; 0 means no bound.
+
+        Nothing for the host, for a device the library cannot write into, or for object storage,
+        none of which reads through staging. Never raises, since the reads pin on demand without it.
+        True if the library took the request."""
+        if not prepin_enabled() or self.streamer is None:
+            return False
+
+        try:
+            device_str = host_or_device(device)
+            support = device_support(device_str)
+            local = [path for path in paths if not reads_object_storage(path)]
+            if support is None or not local:
+                return False
+
+            resolved = resolve_device(device_str)
+            ordinal = 0 if resolved.index is None else resolved.index
+            bound = f"at most {naturalsize(bytesize, binary=True)}" if bytesize else "no bound"
+            logger.debug(
+                f"[RunAI Streamer] prepin request at "
+                f"{datetime.now().isoformat(sep=' ', timespec='milliseconds')}: {len(local)} file(s) "
+                f"to {resolved}, {bound}")
+
+            started = timer()
+            taken = runai_prepin(self.streamer, local, bytesize, support.api_type, ordinal)
+            # The pins themselves start and end on the library's threads, which log "prepin start"
+            # and "prepin end" per reader.
+            logger.debug(
+                f"[RunAI Streamer] prepin request returned at "
+                f"{datetime.now().isoformat(sep=' ', timespec='milliseconds')} after "
+                f"{(timer() - started) * 1000:.1f} ms: {'accepted' if taken else 'not accepted'}")
+            return taken
+        except Exception:
+            logger.debug("[RunAI Streamer] prepin skipped", exc_info=True)
+            return False
 
     def stream_files(
             self,

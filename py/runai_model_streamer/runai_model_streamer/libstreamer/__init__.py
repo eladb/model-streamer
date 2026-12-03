@@ -118,6 +118,19 @@ class LibstreamerDLLWrapper:
         ]
         self.fn_runai_fs_readers_per_mount.restype = ctypes.c_int
 
+        # None for a library that predates it, which a STREAMER_LIBRARY override can name. Prepinning
+        # only speeds a load up, so its absence must not stop the binding from loading.
+        self.fn_runai_prepin = getattr(self.lib, "runai_file_streamer_prepin", None)
+        if self.fn_runai_prepin is not None:
+            self.fn_runai_prepin.argtypes = [
+                t_streamer,
+                ctypes.POINTER(ctypes.c_char_p),                 # paths
+                ctypes.c_uint,                                   # num_paths
+                ctypes.c_size_t,                                 # bytesize
+                RunaiFileStreamerDevice,                         # device, by value
+            ]
+            self.fn_runai_prepin.restype = ctypes.c_int
+
         RunaiFileListCallback = ctypes.CFUNCTYPE(
             None,                # return void
             ctypes.c_char_p,     # path

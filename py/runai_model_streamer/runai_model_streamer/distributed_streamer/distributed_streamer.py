@@ -18,6 +18,7 @@ from runai_model_streamer.file_streamer import (
 )
 
 from runai_model_streamer.file_streamer.file_streamer import host_or_device, resolve_device
+from runai_model_streamer.libstreamer.libstreamer import prepin_enabled
 
 from runai_model_streamer.file_streamer.device_support import device_support
 
@@ -610,6 +611,34 @@ class DistributedStreamer:
                 # every rank of the JOB, while this decision is taken per node - so a node that
                 # released would ask for a new group alone on the next read, and block there until the
                 # timeout. __exit__ releases it, where every rank does so together.
+
+    def prepin(self, paths: List[str], bytesize: int, device: str, is_distributed: bool,
+               discover_ranks: bool = True) -> bool:
+        """FileStreamer.prepin for a load that will read `paths`, with RUNAI_STREAMER_PREPIN=1.
+
+        Discovers the local ranks first, as stream_files would, because the readers the prepin builds
+        divide their depth by the ranks on the node. A distributed load reads a share of `paths` on each
+        rank, so `bytesize` is divided between the ranks; too small a share only leaves the rest to be
+        pinned on demand."""
+        if not prepin_enabled():
+            return False
+
+        try:
+            self.params.set_params([], discover_ranks or is_distributed)
+        except Exception:
+            if not _distribution_is_lost():
+                raise
+            logger.warning(
+                "[RunAI Streamer][Distributed] Warning: local rank discovery failed - "
+                "fallback to non distributed streaming", exc_info=True)
+            self.params.set_rank_without_discovery()
+
+        share = bytesize
+        if is_distributed and bytesize > 0:
+            sharing = (self.get_group_size() if is_global_distribution()
+                       else (self.params.num_processes_on_node or 1))
+            share = -(-bytesize // max(1, sharing))
+        return self.file_streamer.prepin(paths, share, device)
 
     def stream_files(
             self,

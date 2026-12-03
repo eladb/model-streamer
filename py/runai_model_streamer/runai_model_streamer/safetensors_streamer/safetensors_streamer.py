@@ -19,6 +19,8 @@ from typing import List
 from runai_model_streamer.file_streamer import FileChunks
 
 from runai_model_streamer.distributed_streamer import DistributedStreamer
+from runai_model_streamer.file_streamer.file_streamer import reads_object_storage
+from runai_model_streamer.libstreamer.libstreamer import prepin_enabled
 
 import runai_model_streamer.safetensors_streamer.safetensors_pytorch as safetensors_pytorch
 
@@ -246,6 +248,21 @@ class SafetensorsStreamer:
                 f"could not use"
             )
 
+    def _prepin(self, paths: List[str], device: Optional[str], is_distributed: bool,
+                tensor_names: Optional[Collection[str]]) -> None:
+        # Bounded by the file sizes, the only size known before the headers are read. A filtered load
+        # can read far less than its files hold, so it is left to pin on demand.
+        if not prepin_enabled() or tensor_names is not None:
+            return
+        local = [path for path in paths if not reads_object_storage(path)]
+        if not local:
+            return
+        try:
+            bytesize = sum(os.path.getsize(path) for path in local)
+        except OSError:
+            return
+        self.file_streamer.prepin(local, bytesize, device, is_distributed, discover_ranks=is_distributed)
+
     def stream_file(
             self,
             path: str,
@@ -320,8 +337,11 @@ class SafetensorsStreamer:
         file_stream_requests: List[FileChunks] = []
 
         # Start the throughput clock here, right before the first submission: prepare_request issues the
-        # metadata reads (the first submissions), so the measurement spans first submission -> last response.
+        # metadata reads (the first submissions, after any prepin), so the measurement spans first
+        # submission -> last response.
         self.start_time = timer()
+
+        self._prepin(paths, device, is_distributed, tensor_names)
 
         # metadata is created on cpu and each process reads it individually
         safetensors_metadatas = safetensors_pytorch.prepare_request(
