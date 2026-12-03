@@ -456,11 +456,16 @@ class DistributedStreamer:
         back while another distributes: creating a group is the only collective that needs every rank
         of the job, and everything after it runs inside the group. Every rank must call this, whatever
         its own free memory is."""
+        logger.debug("[RunAI Streamer][Distributed] creating the distribution group")
+        started = timer()
         group = self.distributed_streamer.create_group(self.params)
+        logger.debug(f"[RunAI Streamer][Distributed] created the distribution group in "
+                     f"{(timer() - started) * 1000:.1f} ms")
 
         # A RANK THAT CANNOT MEASURE STILL REDUCES, with -1. Raising here instead would leave its
         # peers in the all_reduce below until the group timeout, and they would wait for a reading
         # that is never coming. Free memory is never negative, so nothing else produces this value.
+        started = timer()
         try:
             mine = self.get_device_free_memory(device)
         except Exception as error:
@@ -468,6 +473,9 @@ class DistributedStreamer:
                 "[RunAI Streamer][Distributed] Warning: could not read the free memory on %s: %s",
                 device, error)
             mine = -1
+        logger.debug(f"[RunAI Streamer][Distributed] read the free memory on {device} in "
+                     f"{(timer() - started) * 1000:.1f} ms")
+        started = timer()
 
         # This is the first collective on the group, so it creates the NCCL communicator, and the
         # reading above does not yet show that memory - about 634 MiB on a B200. The memory comes
@@ -483,6 +491,8 @@ class DistributedStreamer:
         free_memory = torch.tensor([mine], dtype=torch.int64, device=device)
         dist.all_reduce(free_memory, op=dist.ReduceOp.MIN, group=group)
         smallest = int(free_memory.item())
+        logger.debug(f"[RunAI Streamer][Distributed] agreed the smallest free memory, the group's "
+                     f"first collective, in {(timer() - started) * 1000:.1f} ms")
 
         # TOGETHER, and not as a fallback. A device torch cannot read is a device the caller cannot
         # load on either, so there is nothing to fall back to - and every rank raises here, at the
@@ -623,6 +633,7 @@ class DistributedStreamer:
         if not prepin_enabled():
             return False
 
+        started = timer()
         try:
             self.params.set_params([], discover_ranks or is_distributed)
         except Exception:
@@ -632,6 +643,8 @@ class DistributedStreamer:
                 "[RunAI Streamer][Distributed] Warning: local rank discovery failed - "
                 "fallback to non distributed streaming", exc_info=True)
             self.params.set_rank_without_discovery()
+        logger.debug(f"[RunAI Streamer][Distributed] prepin found the local ranks in "
+                     f"{(timer() - started) * 1000:.1f} ms")
 
         share = bytesize
         if is_distributed and bytesize > 0:
@@ -667,6 +680,7 @@ class DistributedStreamer:
         # the job (_lose_distribution, which is what the check below recognizes); this load still
         # has a working plain path, and vLLM loads once per worker, so raising here would kill the
         # worker over a stream that never needed its peers.
+        started = timer()
         try:
             self.params.set_params(file_stream_requests, discover_ranks or is_distributed)
         except Exception:
@@ -676,9 +690,14 @@ class DistributedStreamer:
                 "[RunAI Streamer][Distributed] Warning: local rank discovery failed - "
                 "fallback to non distributed streaming", exc_info=True)
             self.params.set_rank_without_discovery()
+        logger.debug(f"[RunAI Streamer][Distributed] set the stream parameters in "
+                     f"{(timer() - started) * 1000:.1f} ms")
 
         # check if distributed streaming can be used
+        started = timer()
         self.set_is_distributed(is_distributed, device)
+        logger.debug(f"[RunAI Streamer][Distributed] chose {'distributed' if self.is_distributed else 'plain'} "
+                     f"streaming in {(timer() - started) * 1000:.1f} ms")
 
         # The group is created BEFORE dispatching, so a creation failure can still choose the plain
         # path. Creation needs every rank of the job; a peer that lost distribution never joins,
