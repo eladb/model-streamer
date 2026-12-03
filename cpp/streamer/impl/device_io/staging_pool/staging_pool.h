@@ -116,8 +116,7 @@ class StagingPool
     // Grows the pool to `buffers` buffers ahead of demand on one thread of its own, bound to the
     // device, and returns at once. Never past the ceiling.
     //
-    // ONE thread: the driver serialises pinning within a process, so more threads pin no faster and
-    // only make the process's other CUDA calls wait longer.
+    // ONE thread: the driver serialises pinning within a process, so more threads pin no faster.
     //
     // The slab being pinned counts against the ceiling from the moment it is planned, and no consumer
     // pins a slab while a prefill is pending: it takes a free buffer or reports none. So the pool

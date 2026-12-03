@@ -226,21 +226,19 @@ int runai_file_streamer_fs_readers_per_mount(
     unsigned *    out_readers
 );
 
-// Starts pinning, ahead of the submissions that will read `paths` into `device`, the staging buffers
-// those reads go through, and returns without waiting for it. Reads nothing and owes no response.
+// Starts pinning the staging buffers that later submissions reading `paths` into `device` will use,
+// and returns without waiting. Reads nothing and owes no response.
 //
-// OPT IN: unless RUNAI_STREAMER_PREPIN=1 it does nothing and returns Success. It also does nothing for
-// a CPU destination, which is never staged, and for object-storage URIs.
+// OPT IN: does nothing and returns Success unless RUNAI_STREAMER_PREPIN=1. Also does nothing for a
+// CPU destination or for object-storage URIs, neither of which is staged.
 //
-// Each asynchronous reader that will serve these files builds its engine now and pins up to its full
-// staging pool - what its queue depth needs - on a thread of its own, so the pinning overlaps whatever
-// the caller does next. No pool pins more than it would on demand. Call it after
-// RUNAI_STREAMER_PROCESS_GROUP_SIZE is set, since that divides the depth, and with the device the
-// submissions will name. When it pins, it settles the filesystem strategy as a first submission
-// does, so runai_file_streamer_set_fs_strategy must come before it.
+// Each asynchronous reader for these files builds its engine and pins, on a thread of its own, no
+// more buffers than its queue depth would use on demand. Call it after
+// RUNAI_STREAMER_PROCESS_GROUP_SIZE is set, since that divides the depth, and after
+// runai_file_streamer_set_fs_strategy, since it settles the filesystem strategy as a first
+// submission does.
 //
-// bytesize  an upper bound on what the coming submissions read from these files. A reader pins no
-//           more buffers than its share of that needs. 0 means no bound.
+// bytesize  an upper bound on what the coming submissions read from these files; 0 means no bound.
 //
 // ret is Success, InvalidParameterError for a null streamer or null paths with num_paths above zero,
 // InvalidDevice or UnsupportedDeviceType as runai_file_streamer_request answers them, or the code the
