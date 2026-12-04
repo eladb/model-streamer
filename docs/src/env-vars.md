@@ -682,17 +682,17 @@ each rank builds the group and its communicator on a thread of its own, from the
 `SafetensorsStreamer.stream_files`, before the safetensors headers are read. The ranks agree the
 smallest free device memory over the gloo group that discovered the local ranks, and each rank
 starts reading its share into its ring. Its tensors go to the caller buffer by buffer as they are
-read, without waiting for the group, until the group is ready or every buffer of the ring holds
-tensors its peers have not received yet. Only the exchange of tensors between the ranks waits for
-the group. The buffers held for it are sent first, and the rank's later tensors come out with that
-exchange, in turn.
+read, without waiting for the group, until the group is ready or the rank has handed over
+[RUNAI_STREAMER_OVERLAP_HOLD](#runai_streamer_overlap_hold) buffers. Only the exchange of tensors
+between the ranks waits for the group. The buffers handed over before it are sent first, each in
+its turn, and the rank's later tensors come out with that exchange.
 
-The held tensors stay in the ring's own buffers, so this uses no memory beyond the ring, and the
-reads stop while every buffer is held. To hold more, give every rank the same deeper ring with
-[RUNAI_STREAMER_DEVICE_RING_SLOTS](#runai_streamer_device_ring_slots) and
-[RUNAI_STREAMER_DEVICE_RING_MIN_TOTAL_GIB](#runai_streamer_device_ring_min_total_gib). A rank that
-reads into host memory and copies to the device holds only its first buffer. A rank that is waiting
-for a buffer when the group is ready takes the group once that buffer is read.
+Each buffer handed over before the group, except the last, is copied to a separate device buffer,
+and its ring buffer is read into again at once, so the reads do not stop while the copies wait to
+be sent. A copy is freed once it has been sent. The last buffer stays in the ring until it is sent.
+A rank that reads into host memory and copies to the device hands over only its first buffer. A
+rank that is waiting for its next buffer when the group is ready takes the group without waiting
+for that buffer.
 
 If the group cannot be created, the rank waits for the reads it started and streams the rest of
 the load without distribution, leaving out the tensors it already handed over. Without this
@@ -705,6 +705,28 @@ setting a rank that cannot create the group streams the whole load without distr
 #### Default value
 
 Unset (OFF)
+
+### RUNAI_STREAMER_OVERLAP_HOLD
+
+The most buffers of its own a rank hands over before the distribution group is ready, with
+[RUNAI_STREAMER_OVERLAP_GROUP](#runai_streamer_overlap_group) on. Read only with that setting on.
+
+All but the last are copied out of the ring, so this costs up to `RUNAI_STREAMER_OVERLAP_HOLD - 1`
+ring buffers of device memory on top of the ring. The copies count against the same budget as the
+ring, set by [RUNAI_STREAMER_DEVICE_MEMORY_FRACTION](#runai_streamer_device_memory_fraction) and
+[RUNAI_STREAMER_DEVICE_MEMORY_LIMIT](#runai_streamer_device_memory_limit): where the budget has
+no room for them beside the ring and the buffers the rank receives into, a rank copies fewer. A
+rank that cannot allocate a copy keeps that buffer in the ring and hands over no more.
+
+`1` hands over the first buffer only, and copies nothing.
+
+#### Values accepted
+
+A positive integer. Any other value is read as the default, with a warning.
+
+#### Default value
+
+`4`
 
 ### RUNAI_STREAMER_GCS_USE_GRPC
 
