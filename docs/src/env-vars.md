@@ -681,9 +681,18 @@ builds the NCCL (or XCCL) communicator, before any rank reads its share of the f
 each rank builds the group and its communicator on a thread of its own, from the start of
 `SafetensorsStreamer.stream_files`, before the safetensors headers are read. The ranks agree the
 smallest free device memory over the gloo group that discovered the local ranks, and each rank
-starts reading its share into its ring. Its first slot of tensors goes to the caller as soon as it
-is read, without waiting for the group. Only the exchange of tensors between the ranks waits for
-the group, and the rank's later tensors come out with that exchange, in turn.
+starts reading its share into its ring. Its tensors go to the caller buffer by buffer as they are
+read, without waiting for the group, until the group is ready or every buffer of the ring holds
+tensors its peers have not received yet. Only the exchange of tensors between the ranks waits for
+the group. The buffers held for it are sent first, and the rank's later tensors come out with that
+exchange, in turn.
+
+The held tensors stay in the ring's own buffers, so this uses no memory beyond the ring, and the
+reads stop while every buffer is held. To hold more, give every rank the same deeper ring with
+[RUNAI_STREAMER_DEVICE_RING_SLOTS](#runai_streamer_device_ring_slots) and
+[RUNAI_STREAMER_DEVICE_RING_MIN_TOTAL_GIB](#runai_streamer_device_ring_min_total_gib). A rank that
+reads into host memory and copies to the device holds only its first buffer. A rank that is waiting
+for a buffer when the group is ready takes the group once that buffer is read.
 
 If the group cannot be created, the rank waits for the reads it started and streams the rest of
 the load without distribution, leaving out the tensors it already handed over. Without this
