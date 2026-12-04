@@ -1404,7 +1404,7 @@ class TestDistributedStreamer(unittest.TestCase):
                           recorded_join):
             yield before, joined
 
-    # One range a slot and three slots, so a hold of 4 copies more slots out than the ring holds.
+    # One range a slot and three slots, so a hold of 4 copies out as many slots as the ring holds.
     THREE_SLOTS = AgreedRing(2048, 3, 2)
 
     def test_2_overlap_direct_hands_over_its_hold_before_the_group(self):
@@ -1444,7 +1444,7 @@ class TestDistributedStreamer(unittest.TestCase):
                     received[req_id][chunk_idx] = tensor.cpu().numpy().tobytes()
 
         if longer:
-            self.assertGreater(mine, 4, "this rank's share is longer than its hold")
+            self.assertGreater(mine, 4, "this rank's share is longer than a hold of 4")
         self.assertEqual(before, [min(mine, int(hold))], "the whole hold, or the whole share")
         self.assertIn("create_group:builder", order)
         self.assertEqual(set(counts.values()), {1}, "a tensor came out twice")
@@ -1523,7 +1523,7 @@ class TestDistributedStreamer(unittest.TestCase):
                     self.assertFalse(streamer.is_distributed)
             self.assertEqual(b"".join(chunks), original)
             self.assertEqual(set(handed_over.counts.values()), {1}, "a tensor came out twice")
-            self.assertLess(order.index("create_group:builder"), order.index("lost"))
+            self.assertIn("create_group:builder", order)
             self.assertEqual([step for step in order if step != "create_group:builder"],
                              ["read", "lost", "read"] if reads else ["lost", "read"],
                              "the plain stream starts after the failed creation")

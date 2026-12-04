@@ -357,7 +357,7 @@ class TestDirectSource(DirectSourceFixture, unittest.TestCase):
 
         self.assertEqual(slots, self.drain(DirectDistributionSource(self.streamer(), ORIGINALS)))
 
-    def test_every_other_call_joins_a_read_still_running(self):
+    def test_the_next_slot_joins_a_read_still_running(self):
         """The generator is driven by one thread at a time, so next_slot() waits for the read."""
         streamer = self.streamer()
         source = DirectDistributionSource(streamer, ORIGINALS)

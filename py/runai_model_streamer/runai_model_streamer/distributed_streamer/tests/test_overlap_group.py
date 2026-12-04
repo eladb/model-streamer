@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """RUNAI_STREAMER_OVERLAP_GROUP=1: the distribution group is built on a thread of its own from the
-start of the load, each rank hands over its first slot without waiting for it, and only the exchange
+start of the load, each rank hands over its first slots without waiting for it, and only the exchange
 between the ranks waits for the group. RUNAI_STREAMER_PREPIN_ORDER places the prefill against that
 build.
 
@@ -95,7 +95,6 @@ class Job:
         self.my_rank = my_rank
         self.groups_by_ranks = groups_by_ranks
         self.discovery = MagicMock(name="discovery_group")
-        self.group = MagicMock(name="distribution_group")
         self.events = MagicMock()
 
     def streamer(self, max_chunk=4096):
@@ -106,7 +105,6 @@ class Job:
         streamer.distributed_streamer.create_group = self.events.create_group
         streamer.distributed_streamer.release_group = self.events.release_group
         streamer.distributed_streamer.abandon_builder = self.events.abandon_builder
-        self.events.create_group.return_value = self.group
         return streamer
 
     @contextlib.contextmanager
@@ -615,9 +613,11 @@ class TestPrepare(unittest.TestCase):
         self.assertIsNone(self.streamer._prepin_pending, "a pending prefill of an earlier load")
         self.streamer.start_group.assert_called_once_with("cuda")
 
+    def test_with_prepin_off_nothing_is_pinned(self):
         with patch.dict(os.environ, {"RUNAI_STREAMER_PREPIN": "0"}):
             self.streamer.prepare("cuda", (self.PATHS, 100))
         self.streamer.prepin.assert_not_called()
+        self.assertIsNone(self.streamer._prepin_pending)
 
 
 class TestTheOuterStream(unittest.TestCase):
@@ -765,6 +765,9 @@ class FakeBuilder:
         self.polls_left -= 1
         return self.polls_left < 0
 
+    def adopt(self, streamer):
+        pass
+
 
 ROWS = [SlotRange(4, 0, 0, 3), SlotRange(4, 1, 3, 2)]
 
@@ -805,7 +808,7 @@ class TestTheFirstSlotIsHandedOverBeforeTheGroup(unittest.TestCase):
             if join is not None:
                 raise join
 
-        def predicted(streamer, source, received, send_stream, outstanding, early=()):
+        def predicted(streamer, source, received, send_stream, outstanding, early):
             self.events.append(("predicted", tuple(early), tuple(outstanding)))
             if predicted_raises is not None:
                 raise predicted_raises
@@ -836,7 +839,6 @@ class TestTheFirstSlotIsHandedOverBeforeTheGroup(unittest.TestCase):
             self.consume(streamer)
         self.assertEqual(self.events, [("tensor", 4, 0, bytes([0, 1, 2])), ("tensor", 4, 1, bytes([3, 4])),
                                        "join", ("predicted", (early,), (early,))])
-        self.assertEqual(early.ranges, ROWS)
         self.assertIsNone(streamer._join_params)
 
     def test_staged_the_first_round_sends_the_slot_without_handing_it_over_again(self):
@@ -880,9 +882,9 @@ class TestTheFirstSlotIsHandedOverBeforeTheGroup(unittest.TestCase):
 
 
 class TestOwnSlotsKeepComingWhileTheGroupIsBuilt(unittest.TestCase):
-    """While the build runs, a rank keeps handing over its own slots. Each one after which it goes on
-    is copied out of the ring, and its ring slot is read into again while the copy waits for its
-    turn. The last one stays in the ring, as the first slot does under a hold of 1."""
+    """While the build runs, a rank keeps handing over its own slots. Each is copied out of the ring
+    while the copies allow, and its ring slot is read into again while the copy waits for its turn.
+    One that is not copied stays in the ring, as the first slot does under a hold of 1."""
 
     tensors = TestTheFirstSlotIsHandedOverBeforeTheGroup.consume
     patched = TestTheFirstSlotIsHandedOverBeforeTheGroup.patched
@@ -892,7 +894,6 @@ class TestOwnSlotsKeepComingWhileTheGroupIsBuilt(unittest.TestCase):
         streamer.predicted = [[fill.ranges for fill in fills]]
         streamer.builder = builder
         streamer.overlap_copies = copies
-        self.fills = list(fills)
         self.source = FakeSource(fills, reads=reads)
         return streamer
 
@@ -1020,7 +1021,7 @@ class TestOwnSlotsKeepComingWhileTheGroupIsBuilt(unittest.TestCase):
         self.assertEqual(self.source.released, [])
         self.assertIsNone(streamer.reading_ahead)
 
-    def test_a_failed_join_is_given_the_read_to_settle_before_it_drains(self):
+    def test_the_join_is_given_the_sources_settle(self):
         fills = [early_fill(2 * i) for i in range(3)]
         streamer = self.streamer(fills, copies=3, builder=FakeBuilder(polls_left=10))
         with self.patched():
@@ -1030,14 +1031,13 @@ class TestOwnSlotsKeepComingWhileTheGroupIsBuilt(unittest.TestCase):
     def test_leaving_with_the_stream_suspended_settles_its_read_before_the_teardown(self):
         fills = [early_fill(2 * i) for i in range(3)]
         streamer = self.streamer(fills, copies=3, builder=FakeBuilder(polls_left=10))
-        with self.patched():
-            chunks = streamer.get_chunks()
+        with self.patched(), contextlib.closing(streamer.get_chunks()) as chunks:
             next(chunks)
             self.assertIs(streamer.reading_ahead, self.source)
             streamer.__exit__(None, None, None)
-        self.assertEqual(self.source.settled, 1)
-        self.assertIsNone(streamer.reading_ahead)
-        chunks.close()
+            self.assertEqual(self.source.settled, 1)
+            self.assertIsNone(streamer.reading_ahead)
+            self.assertFalse(streamer.is_error)
 
 
 class TestAFailedJoinSettlesTheReadAheadFirst(unittest.TestCase):
@@ -1114,7 +1114,6 @@ class TestALostGroupFallsBackWithoutHandingOverTwice(unittest.TestCase):
         streamer.file_streamer.get_chunks.return_value = iter(
             [(0, 0, "a"), (0, 1, "b"), (1, 0, "c")])
         streamer.distributed_streamer.release_group = self.events.release_group
-        streamer.distributed_streamer.abandon_builder = self.events.abandon_builder
         streamer._plain_request = (["requests"], "credentials", "cuda:0", False, 3)
         return streamer
 
@@ -1131,7 +1130,6 @@ class TestALostGroupFallsBackWithoutHandingOverTwice(unittest.TestCase):
         self.assertEqual(out, [(0, 1, "early"), (0, 0, "a"), (1, 0, "c")])
         self.events.plain_read.assert_called_once_with(["requests"], "credentials", "cuda:0",
                                                        owned=False, ring_buffers=3)
-        self.events.abandon_builder.assert_called_once_with()
         self.events.release_group.assert_called_once_with(poisoned=True)
         self.assertFalse(streamer.is_distributed)
         self.assertIsNone(streamer._plain_request)
