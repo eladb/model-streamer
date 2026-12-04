@@ -156,8 +156,8 @@ def overlap_hold() -> int:
         hold = 0
     if hold >= 1:
         return hold
-    logger.warning(f"[RunAI Streamer] Warning: RUNAI_STREAMER_OVERLAP_HOLD={value!r} is not a "
-                   f"positive integer - using {DEFAULT_OVERLAP_HOLD}")
+    logger.warning(f"[RunAI Streamer][Distributed] Warning: RUNAI_STREAMER_OVERLAP_HOLD={value!r} is "
+                   f"not a positive integer - using {DEFAULT_OVERLAP_HOLD}")
     return DEFAULT_OVERLAP_HOLD
 
 
@@ -189,8 +189,8 @@ def prepin_order() -> str:
     value = os.environ.get("RUNAI_STREAMER_PREPIN_ORDER", "before")
     if value in PREPIN_ORDERS:
         return value
-    logger.warning(f"[RunAI Streamer] Warning: RUNAI_STREAMER_PREPIN_ORDER={value!r} is not one of "
-                   f"{', '.join(PREPIN_ORDERS)} - using before")
+    logger.warning(f"[RunAI Streamer][Distributed] Warning: RUNAI_STREAMER_PREPIN_ORDER={value!r} is "
+                   f"not one of {', '.join(PREPIN_ORDERS)} - using before")
     return "before"
 
 
@@ -591,7 +591,7 @@ class DistributedStreamer:
     def agree_free_memory_before_the_group(self, device: str) -> int:
         """get_min_device_free_memory without creating the distribution group, for
         RUNAI_STREAMER_OVERLAP_GROUP=1. The readings travel over the gloo discovery group, so the
-        device-backed group and its communicator can be built once this rank's reads are under way.
+        device-backed group and its communicator can be built beside this rank's reads.
 
         Every rank of the job takes part and receives every reading, and keeps the smallest among
         the ranks it will distribute with: the figure the reduction over that group would agree."""
@@ -904,7 +904,7 @@ class DistributedStreamer:
         # (get_min_device_free_memory created it) and this returns the held handle.
         #
         # Under RUNAI_STREAMER_OVERLAP_GROUP=1 the group is being built on a thread of its own, and
-        # get_chunks takes it once this rank's first slot is handed over (see join_group).
+        # get_chunks takes it once this rank's first slots are handed over (see join_group).
         if self.is_distributed and not overlap:
             try:
                 self.distributed_streamer.create_group(self.params)
@@ -1009,7 +1009,6 @@ class DistributedStreamer:
                 exc_info=True)
 
         # OUTSIDE the handler, whose traceback holds the failed stream's ring and buffers.
-        self.distributed_streamer.abandon_builder()
         self.distributed_streamer.release_group(poisoned=True)
         self.is_distributed = False
         requests, credentials, device, owned, ring_buffers = self._plain_request
@@ -1194,7 +1193,7 @@ class _distributedStreamer:
     predicted: Optional[List[List[List[SlotRange]]]] = None
     # The group being built on a thread of its own (RUNAI_STREAMER_OVERLAP_GROUP=1), until taken.
     builder: Optional[_GroupBuilder] = None
-    # The params get_chunks joins the group with, once it has handed over this rank's first slot.
+    # The params get_chunks joins the group with, once it has handed over this rank's first slots.
     _join_params: Optional[_distributedStreamerParams] = None
     # The direct source of the stream under way, which may be reading its next slot on a thread of
     # its own.
@@ -1505,7 +1504,7 @@ class _distributedStreamer:
             overlap: bool = False,
     ) -> None:
         """overlap dispatches this rank's reads before the distribution group is ready, and get_chunks
-        takes the group once it has handed over this rank's first slot (see join_group).
+        takes the group once it has handed over this rank's first slots (see join_group).
 
         ring_buffers is the caller's depth. It reaches the HOST ring only.
 
@@ -1730,7 +1729,7 @@ class _distributedStreamer:
     def join_group(self, params: _distributedStreamerParams,
                    settle: Optional[Callable[[], None]] = None) -> None:
         """Takes the group built ahead - or creates it, where nothing built one - checks that it
-        places this rank where its share was cut for, and runs the first collective on it. settle
+        places this rank where its share was cut for, and agrees the slot size over it. settle
         joins a read still running on another thread, and is called before the streamer is drained
         on a failure."""
         try:
@@ -1896,9 +1895,9 @@ class _distributedStreamer:
 
         try:
             # RUNAI_STREAMER_OVERLAP_GROUP=1: this rank's own slots are handed over while the group is
-            # still being built, because the peers receive each one in its turn. The first always,
-            # kept in the ring. Each later one only while the build runs, up to the copies the
-            # budget allows: the slot before it is copied out and its ring slot read into again.
+            # still being built, because the peers receive each one in its turn. Each is then copied
+            # out of the ring while the build runs and `copies` allows, so the ring reads on; one that
+            # is not copied stays in the ring and ends the loop.
             if self._join_params is not None:
                 params, self._join_params = self._join_params, None
                 delivered: Set[Tuple[int, int]] = set()
@@ -1913,12 +1912,12 @@ class _distributedStreamer:
                         delivered.add((row.file_id, row.range_index))
                         view = filled.memory[row.offset: row.offset + row.size]
                         yield row.file_id, row.range_index, self.own(view) if self.owned else view
-                    kept = (self.copy_out(filled, send_stream)
-                            if len(early) < copies and not builder.done() else None)
-                    if kept is None:
+                    copied_out = (self.copy_out(filled, send_stream)
+                                  if len(early) < copies and not builder.done() else None)
+                    if copied_out is None:
                         early.append(filled)
                         break
-                    copied, done = kept
+                    copied, done = copied_out
                     source.release_ahead(filled, done)
                     del outstanding[0]
                     early.append(copied)
@@ -2150,7 +2149,7 @@ class _distributedStreamer:
         return not builder.done()
 
     def stream_predicted(self, source, received_buffer: torch.Tensor, send_stream,
-                         outstanding: List, early: Optional[Deque[Filled]] = None) -> Iterator:
+                         outstanding: List, early: Deque[Filled]) -> Iterator:
         """Post one broadcast, then consume the one before it. `early` are this rank's first slots,
         already handed over, oldest first: copies out of the ring, then at most the ring slot in
         outstanding. Each is sent in its turn and not handed over again, and taken off `early` as it
@@ -2192,7 +2191,6 @@ class _distributedStreamer:
         # turn. A copy has no slot to give back.
         from_ring = False
         receives = 0
-        unsent = early if early is not None else deque()
 
         def consume(entry):
             """Wait for a posted transfer, hand its ranges over, and return the slot's event."""
@@ -2242,8 +2240,8 @@ class _distributedStreamer:
                             # CLEARED AS IT GOES BACK. next_slot below can raise, and the finally in
                             # get_chunks would otherwise hand the same slot back a second time.
                             del outstanding[0]
-                        if unsent:
-                            filled = unsent.popleft()
+                        if early:
+                            filled = early.popleft()
                             handed_over = True
                         else:
                             filled = source.next_slot()
@@ -2290,8 +2288,8 @@ class _distributedStreamer:
             # THE NET UNDER THE WHOLE SCHEME. A peer reads these bytes at offsets it computed instead of
             # received, so a slot the ring filled and no rank expected is never sent, and the weights in
             # it go missing with nothing raised.
-            if unsent:
-                leftover = unsent[0]
+            if early:
+                leftover = early[0]
             else:
                 leftover = source.next_slot()
                 if leftover is not None:
@@ -2447,10 +2445,10 @@ class _GroupBuilder:
     """Builds the distribution group, and a device-backed group's communicator, on a thread of its
     own (RUNAI_STREAMER_OVERLAP_GROUP=1).
 
-    ITS OWN _distributedStreamer, so the thread writes nothing the main thread reads: the main thread
-    takes the group with adopt(), or gives it up with abandon(). While it builds, the main thread
-    must create no group - every rank has to create its groups in the same order - and may use the
-    discovery group only where this thread does not: the free memory agreement runs for
+    ITS OWN _distributedStreamer, so the thread shares no instance state with the main thread: the
+    main thread takes the group with adopt(), or gives it up with abandon(). While it builds, the
+    main thread must create no group - every rank has to create its groups in the same order - and
+    may use the discovery group only where this thread does not: the free memory agreement runs for
     device-backed groups, and only a gloo group casts a cache vote."""
 
     def __init__(self, params: _distributedStreamerParams, device: torch.device,

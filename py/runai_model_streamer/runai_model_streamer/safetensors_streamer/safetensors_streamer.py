@@ -339,13 +339,13 @@ class SafetensorsStreamer:
         file_stream_requests: List[FileChunks] = []
 
         # Start the throughput clock here, right before the first submission: prepare_request issues the
-        # metadata reads (the first submissions), so the measurement spans first submission -> last
-        # response.
+        # metadata reads (the first submissions), so the measurement spans first submission -> last response.
         self.start_time = timer()
 
         prepin = self._prepin_request(paths, tensor_names)
         if is_distributed:
-            # Before the headers, so the group build and the prefill run beside the header reads.
+            # Before the headers, so the group build, and the prefill under the default order, run
+            # beside the header reads.
             self.file_streamer.prepare(device, prepin)
 
         # metadata is created on cpu and each process reads it individually
