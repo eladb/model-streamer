@@ -6,8 +6,7 @@
 
 from __future__ import annotations
 from collections import deque
-from typing import (Any, Callable, Deque, Dict, Iterable, List, Iterator, NamedTuple, Optional,
-                    Set, Tuple)
+from typing import Any, Callable, Deque, Dict, List, Iterator, NamedTuple, Optional, Set, Tuple
 import torch
 import torch.distributed as dist
 import copy
@@ -134,9 +133,45 @@ def is_global_distribution() -> bool:
 
 def overlap_group_enabled() -> bool:
     """RUNAI_STREAMER_OVERLAP_GROUP=1: the distribution group is built on a thread of its own from
-    the start of the load, each rank dispatches its reads and hands over the first slot it reads
-    without waiting for it, and only the exchange between the ranks waits for the group."""
+    the start of the load, each rank dispatches its reads and hands over its own slots without
+    waiting for it, and only the exchange between the ranks waits for the group."""
     return os.environ.get("RUNAI_STREAMER_OVERLAP_GROUP") == "1"
+
+
+DEFAULT_OVERLAP_HOLD = 4
+
+OVERLAP_POLL_SECONDS = 0.005
+"""How often a rank waiting for its next slot before the group checks whether the group is built."""
+
+
+def overlap_hold() -> int:
+    """RUNAI_STREAMER_OVERLAP_HOLD, under RUNAI_STREAMER_OVERLAP_GROUP=1: the most of its own slots a
+    rank hands over before the group is usable. 1 hands over the first slot only."""
+    value = os.environ.get("RUNAI_STREAMER_OVERLAP_HOLD")
+    if value is None:
+        return DEFAULT_OVERLAP_HOLD
+    try:
+        hold = int(value)
+    except ValueError:
+        hold = 0
+    if hold >= 1:
+        return hold
+    logger.warning(f"[RunAI Streamer] Warning: RUNAI_STREAMER_OVERLAP_HOLD={value!r} is not a "
+                   f"positive integer - using {DEFAULT_OVERLAP_HOLD}")
+    return DEFAULT_OVERLAP_HOLD
+
+
+def overlap_copies(min_free_bytes: Optional[int], file_stream_requests: List[FileChunks],
+                   agreed: Optional["AgreedRing"]) -> int:
+    """How many of its early slots a rank may copy out of its ring before the group, so the ring
+    goes on reading while they wait for their turn: all but the last of RUNAI_STREAMER_OVERLAP_HOLD,
+    as far as the device ring budget has room for them beside the ring and its receive buffers."""
+    wanted = overlap_hold() - 1
+    if wanted <= 0 or min_free_bytes is None or agreed is None or agreed.buffer_size <= 0:
+        return 0
+    budget = device_ring_budget(min_free_bytes, file_stream_requests)
+    room = budget // agreed.buffer_size - agreed.num_buffers - agreed.receive_buffers
+    return max(0, min(wanted, room))
 
 
 PREPIN_ORDERS = ("before", "with", "after")
@@ -1168,6 +1203,7 @@ class _distributedStreamer:
         self.sends_directly = False
         self.slot_shape = None
         self.receive_buffers = 0
+        self.overlap_copies = 0
         self.rank_file_chunks_list = {} # post Partitioning FileChunks to be streamed by this rank
         self.rank_dicts_map = {} # maps post partitioning FileChunks.id and chunk index to the original FileChunks.id and chunk index and chunk size
         self.total_chunks_to_read = 0
@@ -1582,6 +1618,7 @@ class _distributedStreamer:
         # BEFORE the empty-share return below. A rank with nothing to read still receives from its
         # peers, so it needs the prediction as much as a rank that reads.
         self.predicted = None
+        self.overlap_copies = 0
         if self.sends_directly:
             # ONE PASS over the file list, not one per rank. Working a share out reads every
             # tensor of the model, and the cut points are the same for everyone, so asking rank by
@@ -1664,6 +1701,10 @@ class _distributedStreamer:
                     owned=False, slot_shape=self.slot_shape, sent_from=True,
                     max_ranges_per_slot=SENT_RING_BOUNDS.max_ranges,
                 )
+            elif overlap:
+                # Not after a shallower retry: this rank is already short of device memory.
+                self.overlap_copies = overlap_copies(params.min_device_free_memory,
+                                                     file_stream_requests, agreed)
         else:
             # The caller's depth reaches the host ring and only the host ring. The device path
             # ignores it on purpose - its shape is agreed across the group - so this is the one
@@ -1825,43 +1866,48 @@ class _distributedStreamer:
 
         chunks_to_read = [self.total_chunks_to_read]
 
-        # The slots this rank is holding, oldest first, in a list so the finally below and the
-        # predicted loop - which is a generator of its own - name the same ones.
+        # The ring slot this rank is holding, in a list so the finally below and the predicted loop -
+        # which is a generator of its own - name the same one.
         outstanding: List[Filled] = []
-        # Handed over before the group was taken and not sent yet, oldest first.
+        # Handed over before the group was taken and not sent yet, oldest first: copies out of the
+        # ring, then at most one ring slot, which is outstanding[0].
         early: Deque[Filled] = deque()
-        # Set once a slot is held behind another. Giving several back would refill each of them,
-        # so the cleanup closes the source instead.
-        held_back = False
 
         try:
             # RUNAI_STREAMER_OVERLAP_GROUP=1: this rank's own slots are handed over while the group is
-            # still being built, and held, because the peers receive each one in its turn. The first
-            # always; then more while the build runs, as long as the source can hold them.
+            # still being built, because the peers receive each one in its turn. The first always,
+            # kept in the ring. Each later one only while the build runs, up to the copies the
+            # budget allows: the slot before it is copied out and its ring slot read into again.
             if self._join_params is not None:
                 params, self._join_params = self._join_params, None
                 delivered: Set[Tuple[int, int]] = set()
                 builder = self.builder
-                limit = source.hold_limit if builder is not None else 1
-                while (self.reading_from_storage and len(early) < limit
-                       and (not early or not builder.done())):
-                    if early:
-                        held_back = True
-                        filled = source.next_slot(hold=True)
-                    else:
-                        filled = source.next_slot()
+                copies = self.overlap_copies if builder is not None else 0
+                while self.reading_from_storage:
+                    filled = source.next_slot()
                     if filled is None:
                         break
-                    early.append(filled)
                     outstanding.append(filled)
                     for row in filled.ranges:
                         delivered.add((row.file_id, row.range_index))
                         view = filled.memory[row.offset: row.offset + row.size]
                         yield row.file_id, row.range_index, self.own(view) if self.owned else view
+                    kept = (self.copy_out(filled, send_stream)
+                            if len(early) < copies and not builder.done() else None)
+                    if kept is None:
+                        early.append(filled)
+                        break
+                    copied, done = kept
+                    source.release_ahead(filled, done)
+                    del outstanding[0]
+                    early.append(copied)
+                    if not self.next_slot_before_group(source, builder):
+                        break
                 if early:
                     logger.debug(f"[RunAI Streamer][Distributed] Rank {self.original_group_rank}: "
                                  f"handed over {len(early)} slot(s) of its own before taking the "
-                                 f"group")
+                                 f"group, {len(early) - len(outstanding)} of them copied out of "
+                                 f"the ring")
                 try:
                     self.join_group(params)
                 except Exception as error:
@@ -1953,19 +1999,21 @@ class _distributedStreamer:
             outstanding.clear()
             raise
         finally:
+            # A read release_ahead() started drives the streamer from its own thread, and the
+            # streamer must not be touched or torn down under it.
+            settle = getattr(source, "settle", None)
+            if settle is not None:
+                try:
+                    settle()
+                except Exception:
+                    logger.exception(
+                        f"[RunAI Streamer][Distributed] rank {self.original_group_rank}: the read "
+                        f"of the next slot failed while the stream was ending"
+                    )
             # A FINALLY, because an exception from the broadcast leaves the slot held with no
             # other path back. A source the library refills is resumed BY the release, and the
             # event goes with it, so the pool can wait on that event instead of the whole stream.
-            if outstanding and held_back:
-                outstanding.clear()
-                try:
-                    source.close()
-                except Exception:
-                    logger.exception(
-                        f"[RunAI Streamer][Distributed] rank {self.original_group_rank}: could not "
-                        f"close the stream its held slots came from"
-                    )
-            elif outstanding:
+            if outstanding:
                 try:
                     # NO GUARD HERE, deliberately. Asking it again would re-raise whatever stopped
                     # the loop - a caller that moved streams fails the check at the release above,
@@ -2049,11 +2097,41 @@ class _distributedStreamer:
         """
         return buffer.clone()
 
+    def copy_out(self, filled: Filled, send_stream: Any) -> Optional[Tuple[Filled, Any]]:
+        """A device copy of filled, to send in its turn instead of the ring slot, and the event that
+        slot is released with. None where the device has no room for the copy."""
+        size = len(filled.memory)
+        try:
+            copied = aligned_device_buffer(size, self.device)[:size]
+        except torch.cuda.OutOfMemoryError:
+            logger.warning(
+                f"[RunAI Streamer][Distributed] Rank {self.original_group_rank}: not enough device "
+                f"memory to copy a slot out of the ring before the group - keeping it in the ring"
+            )
+            return None
+        copied.copy_(filled.memory)
+        done = self.slot_is_free(send_stream)
+        # Waited for HERE: a slot released with an event still running stays out of the ring until
+        # the next release, which before the group is a whole slot's read away.
+        if done is not None:
+            done.synchronize()
+        return Filled(memory=copied, ranges=filled.ranges), done
+
+    @staticmethod
+    def next_slot_before_group(source: DirectDistributionSource, builder: Any) -> bool:
+        """Wait for the slot release_ahead() is reading or for the group, whichever comes first.
+        True when the slot did and the group is still being built."""
+        while not source.wait_ahead(OVERLAP_POLL_SECONDS):
+            if builder.done():
+                return False
+        return not builder.done()
+
     def stream_predicted(self, source, received_buffer: torch.Tensor, send_stream,
-                         outstanding: List, early: Iterable[Filled] = ()) -> Iterator:
+                         outstanding: List, early: Optional[Deque[Filled]] = None) -> Iterator:
         """Post one broadcast, then consume the one before it. `early` are this rank's first slots,
-        already handed over and in outstanding, oldest first: each is sent in its turn and not handed
-        over again.
+        already handed over, oldest first: copies out of the ring, then at most the ring slot in
+        outstanding. Each is sent in its turn and not handed over again, and taken off `early` as it
+        is, so a copy is freed once its send is joined.
 
         A transfer runs while the caller is still working through the tensors of the slot before it.
         ONE turn of lookahead, not two: a second live post would need a second ring slot, and the
@@ -2087,9 +2165,11 @@ class _distributedStreamer:
 
         posted = None
         pending_event = None
-        started = False
+        # Whether this rank's last send was a ring slot, which goes back to the source at its next
+        # turn. A copy has no slot to give back.
+        from_ring = False
         receives = 0
-        unsent = deque(early)
+        unsent = early if early is not None else deque()
 
         def consume(entry):
             """Wait for a posted transfer, hand its ranges over, and return the slot's event."""
@@ -2133,7 +2213,8 @@ class _distributedStreamer:
 
                     handed_over = False
                     if mine:
-                        if started:
+                        if from_ring:
+                            from_ring = False
                             source.release(outstanding[0], pending_event)
                             # CLEARED AS IT GOES BACK. next_slot below can raise, and the finally in
                             # get_chunks would otherwise hand the same slot back a second time.
@@ -2145,7 +2226,7 @@ class _distributedStreamer:
                             filled = source.next_slot()
                             if filled is not None:
                                 outstanding.append(filled)
-                        started = True
+                        from_ring = filled is not None and bool(outstanding) and outstanding[0] is filled
                         self.check_fill_matches_prediction(rows, filled.ranges if filled else [],
                                                            filled.memory if filled else None)
                         buffer = filled.memory
@@ -2179,7 +2260,7 @@ class _distributedStreamer:
                 # JOINED, so the cleanup below has nothing left to do on the way out.
                 posted = None
 
-            if started:
+            if from_ring:
                 source.release(outstanding[0], pending_event)
                 del outstanding[0]
 

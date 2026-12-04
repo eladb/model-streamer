@@ -725,19 +725,31 @@ class TestTheOuterStream(unittest.TestCase):
 
 
 class FakeSource:
-    def __init__(self, fills, hold_limit=1):
+    def __init__(self, fills, reads=None):
         self.fills = list(fills)
-        self.hold_limit = hold_limit
         self.closed = False
         self.released = []
-        self.holds = 0
+        self.ahead = []
+        self.settled = 0
+        # How many polls each read release_ahead() starts takes to finish.
+        self.reads = reads
 
-    def next_slot(self, hold=False):
-        self.holds += hold
+    def next_slot(self):
         return self.fills.pop(0) if self.fills else None
 
     def release(self, filled, done=None):
         self.released.append(filled)
+
+    def release_ahead(self, filled, done=None):
+        self.ahead.append(filled)
+        self.polls_left = 0 if self.reads is None else self.reads
+
+    def wait_ahead(self, timeout=None):
+        self.polls_left -= 1
+        return self.polls_left < 0
+
+    def settle(self):
+        self.settled += 1
 
     def close(self):
         self.closed = True
@@ -867,69 +879,126 @@ class TestTheFirstSlotIsHandedOverBeforeTheGroup(unittest.TestCase):
 
 
 class TestOwnSlotsKeepComingWhileTheGroupIsBuilt(unittest.TestCase):
-    """While the build runs, a rank keeps handing over its own slots, holding each, up to as many as
-    its source can hold. Then it takes the group, and the peers receive every held slot in its turn."""
+    """While the build runs, a rank keeps handing over its own slots. Each one after which it goes on
+    is copied out of the ring, and its ring slot is read into again while the copy waits for its
+    turn. The last one stays in the ring, as the first slot does under a hold of 1."""
 
     tensors = TestTheFirstSlotIsHandedOverBeforeTheGroup.consume
     patched = TestTheFirstSlotIsHandedOverBeforeTheGroup.patched
 
-    def streamer(self, fills, hold_limit, builder):
+    def streamer(self, fills, copies, builder, reads=None):
         streamer = TestTheFirstSlotIsHandedOverBeforeTheGroup.streamer(self, sends_directly=True)
         streamer.predicted = [[fill.ranges for fill in fills]]
         streamer.builder = builder
+        streamer.overlap_copies = copies
         self.fills = list(fills)
-        self.source = FakeSource(fills, hold_limit=hold_limit)
+        self.source = FakeSource(fills, reads=reads)
         return streamer
 
     def handed_over(self):
         return [event[2] for event in self.events if event[0] == "tensor"]
 
-    def test_it_stops_at_the_slots_its_source_can_hold(self):
-        fills = [early_fill(2 * i) for i in range(4)]
-        streamer = self.streamer(fills, hold_limit=3, builder=FakeBuilder(polls_left=10))
+    def sent(self):
+        """What the predicted loop was given: its early slots, then what was outstanding."""
+        (predicted,) = [event for event in self.events if event[0] == "predicted"]
+        return predicted[1], predicted[2]
+
+    def assertCopyOf(self, copied, filled):
+        self.assertIsNot(copied, filled)
+        self.assertIsNot(copied.memory, filled.memory)
+        self.assertEqual(copied.ranges, filled.ranges)
+        self.assertEqual(copied.memory.tolist(), filled.memory.tolist())
+
+    def test_each_slot_but_the_last_is_copied_and_its_ring_slot_read_into_again(self):
+        fills = [early_fill(2 * i) for i in range(5)]
+        streamer = self.streamer(fills, copies=3, builder=FakeBuilder(polls_left=10))
         with self.patched():
             self.tensors(streamer)
 
-        held = tuple(fills[:3])
-        self.assertEqual(self.handed_over(), list(range(6)), "three slots of two tensors each")
-        self.assertEqual(self.events[6:], ["join", ("predicted", held, held)])
-        self.assertEqual(self.source.holds, 2, "each slot after the first is asked for held")
-        self.assertEqual(self.source.fills, [fills[3]], "the fourth waits for the exchange")
+        self.assertEqual(self.handed_over(), list(range(8)), "four slots of two tensors each")
+        self.assertEqual(self.events[8], "join")
+        early, outstanding = self.sent()
+        for copied, filled in zip(early[:3], fills[:3]):
+            self.assertCopyOf(copied, filled)
+        self.assertIs(early[3], fills[3])
+        self.assertEqual(outstanding, (fills[3],), "only the last is still a ring slot")
+        self.assertEqual(self.source.ahead, fills[:3])
+        self.assertEqual(self.source.fills, [fills[4]], "the fifth waits for the exchange")
 
-    def test_it_stops_once_the_group_is_built(self):
-        fills = [early_fill(2 * i) for i in range(4)]
-        streamer = self.streamer(fills, hold_limit=4, builder=FakeBuilder(polls_left=1))
-        with self.patched():
-            self.tensors(streamer)
-
-        held = tuple(fills[:2])
-        self.assertEqual(self.handed_over(), list(range(4)))
-        self.assertEqual(self.events[4:], ["join", ("predicted", held, held)])
-
-    def test_it_stops_where_the_stream_ends(self):
+    def test_a_hold_of_one_hands_over_the_first_slot_only_and_copies_nothing(self):
         fills = [early_fill(0), early_fill(2)]
-        streamer = self.streamer(fills, hold_limit=4, builder=FakeBuilder(polls_left=10))
-        with self.patched():
-            self.tensors(streamer)
-
-        held = tuple(fills)
-        self.assertEqual(self.handed_over(), list(range(4)))
-        self.assertEqual(self.events[4:], ["join", ("predicted", held, held)])
-
-    def test_with_nothing_building_the_group_only_the_first_slot_comes_first(self):
-        """join_group then creates the group itself, on this thread, so nothing else is held."""
-        fills = [early_fill(0), early_fill(2)]
-        streamer = self.streamer(fills, hold_limit=4, builder=None)
+        streamer = self.streamer(fills, copies=0, builder=FakeBuilder(polls_left=10))
         with self.patched():
             self.tensors(streamer)
 
         self.assertEqual(self.handed_over(), [0, 1])
         self.assertEqual(self.events[2:], ["join", ("predicted", (fills[0],), (fills[0],))])
-        self.assertEqual(self.source.holds, 0)
+        self.assertEqual(self.source.ahead, [])
+
+    def test_it_stops_once_the_group_is_built(self):
+        fills = [early_fill(2 * i) for i in range(4)]
+        streamer = self.streamer(fills, copies=3, builder=FakeBuilder(polls_left=2))
+        with self.patched():
+            self.tensors(streamer)
+
+        self.assertEqual(self.handed_over(), list(range(4)))
+        early, outstanding = self.sent()
+        self.assertCopyOf(early[0], fills[0])
+        self.assertEqual(early[1:], (fills[1],))
+        self.assertEqual(outstanding, (fills[1],))
+
+    def test_a_group_built_while_the_next_slot_is_read_is_taken_without_waiting_for_it(self):
+        fills = [early_fill(2 * i) for i in range(3)]
+        streamer = self.streamer(fills, copies=3, builder=FakeBuilder(polls_left=3), reads=10)
+        with self.patched():
+            self.tensors(streamer)
+
+        self.assertEqual(self.handed_over(), [0, 1])
+        early, outstanding = self.sent()
+        self.assertEqual(len(early), 1)
+        self.assertCopyOf(early[0], fills[0])
+        self.assertEqual(outstanding, (), "the slot being read goes to the exchange")
+        self.assertEqual(self.source.fills, fills[1:])
+
+    def test_it_stops_where_the_stream_ends(self):
+        fills = [early_fill(0), early_fill(2)]
+        streamer = self.streamer(fills, copies=3, builder=FakeBuilder(polls_left=10))
+        with self.patched():
+            self.tensors(streamer)
+
+        self.assertEqual(self.handed_over(), list(range(4)))
+        early, outstanding = self.sent()
+        self.assertEqual(len(early), 2)
+        for copied, filled in zip(early, fills):
+            self.assertCopyOf(copied, filled)
+        self.assertEqual(outstanding, ())
+
+    def test_with_nothing_building_the_group_only_the_first_slot_comes_first(self):
+        """join_group then creates the group itself, on this thread, so nothing else is handed over."""
+        fills = [early_fill(0), early_fill(2)]
+        streamer = self.streamer(fills, copies=3, builder=None)
+        with self.patched():
+            self.tensors(streamer)
+
+        self.assertEqual(self.handed_over(), [0, 1])
+        self.assertEqual(self.events[2:], ["join", ("predicted", (fills[0],), (fills[0],))])
+        self.assertEqual(self.source.ahead, [])
+
+    def test_no_room_for_a_copy_keeps_the_slot_in_the_ring(self):
+        fills = [early_fill(0), early_fill(2)]
+        streamer = self.streamer(fills, copies=3, builder=FakeBuilder(polls_left=10))
+        with self.patched(), \
+                patch.object(module, "aligned_device_buffer",
+                             side_effect=torch.cuda.OutOfMemoryError("no room")):
+            self.tensors(streamer)
+
+        self.assertEqual(self.handed_over(), [0, 1])
+        self.assertEqual(self.events[2:], ["join", ("predicted", (fills[0],), (fills[0],))])
+        self.assertEqual(self.source.ahead, [])
 
     def test_a_lost_group_says_every_tensor_that_was_handed_over(self):
         fills = [early_fill(2 * i) for i in range(3)]
-        streamer = self.streamer(fills, hold_limit=3, builder=FakeBuilder(polls_left=10))
+        streamer = self.streamer(fills, copies=2, builder=FakeBuilder(polls_left=10))
         with self.patched(join=RuntimeError("group creation timed out")), \
                 patch.object(module, "_distribution_is_lost", return_value=True):
             with self.assertRaises(GroupLost) as caught:
@@ -939,17 +1008,50 @@ class TestOwnSlotsKeepComingWhileTheGroupIsBuilt(unittest.TestCase):
         self.assertTrue(self.source.closed)
         self.assertEqual(self.source.released, [], "a release would have the ring read another slot")
 
-    def test_a_failure_after_the_group_closes_the_source_instead_of_giving_slots_back(self):
-        """Giving several held slots back would refill each, reading further into a stream that
-        is ending."""
+    def test_the_stream_joins_a_read_still_running_on_the_way_out(self):
         fills = [early_fill(2 * i) for i in range(3)]
-        streamer = self.streamer(fills, hold_limit=3, builder=FakeBuilder(polls_left=10))
+        streamer = self.streamer(fills, copies=3, builder=FakeBuilder(polls_left=3), reads=10)
         with self.patched(predicted_raises=RuntimeError("the first broadcast failed")):
             with self.assertRaisesRegex(RuntimeError, "first broadcast failed"):
                 self.tensors(streamer)
 
-        self.assertTrue(self.source.closed)
+        self.assertEqual(self.source.settled, 1)
         self.assertEqual(self.source.released, [])
+
+
+class TestHowManySlotsAreCopied(unittest.TestCase):
+    """RUNAI_STREAMER_OVERLAP_HOLD, less the slot that stays in the ring, as far as the device ring
+    budget has room beside the ring and its receive buffers."""
+
+    GIB = 1024 ** 3
+    RING = module.AgreedRing(buffer_size=2 * GIB, num_buffers=4, receive_buffers=2)
+
+    def copies(self, free, hold=None, ring=RING):
+        env = {} if hold is None else {"RUNAI_STREAMER_OVERLAP_HOLD": hold}
+        with patch.dict(os.environ, env), \
+                patch.object(module, "device_ring_budget", side_effect=lambda free, files: free):
+            if hold is None:
+                os.environ.pop("RUNAI_STREAMER_OVERLAP_HOLD", None)
+            return module.overlap_copies(free, [], ring)
+
+    def test_the_default_hold_of_4_copies_3_where_there_is_room(self):
+        self.assertEqual(self.copies(100 * self.GIB), 3)
+
+    def test_a_hold_of_1_copies_nothing(self):
+        self.assertEqual(self.copies(100 * self.GIB, hold="1"), 0)
+
+    def test_the_budget_lowers_it(self):
+        self.assertEqual(self.copies(14 * self.GIB, hold="8"), 1)
+        self.assertEqual(self.copies(12 * self.GIB, hold="8"), 0)
+
+    def test_nothing_without_a_figure_or_a_ring(self):
+        self.assertEqual(self.copies(None), 0)
+        self.assertEqual(self.copies(100 * self.GIB, ring=None), 0)
+
+    def test_a_value_that_is_not_a_positive_integer_is_the_default(self):
+        for value in ("0", "-2", "two"):
+            with self.assertLogs(module.logger, level="WARNING"):
+                self.assertEqual(self.copies(100 * self.GIB, hold=value), 3)
 
 
 class TestALostGroupFallsBackWithoutHandingOverTwice(unittest.TestCase):

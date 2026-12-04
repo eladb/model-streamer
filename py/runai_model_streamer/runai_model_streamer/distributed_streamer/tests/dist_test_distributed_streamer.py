@@ -599,10 +599,9 @@ class TestDistributedStreamer(unittest.TestCase):
             def __init__(self, inner):
                 built.append(self)
                 self._inner = inner
-                self.hold_limit = inner.hold_limit
 
-            def next_slot(self, hold=False):
-                return self._inner.next_slot(hold)
+            def next_slot(self):
+                return self._inner.next_slot()
 
             def release(self, filled, done=None):
                 releases.append(done)
@@ -1378,10 +1377,14 @@ class TestDistributedStreamer(unittest.TestCase):
         support = DeviceSupport(api_type=RUNAI_FILE_STREAMER_DEVICE_CPU, new_event=FakeEvent,
                                 current_stream=lambda device=None: FakeStream())
         module = distributed_streamer_module.__name__
+        # A gloo job agrees no free memory, so the copies are budgeted from a figure with room.
+        copies = distributed_streamer_module.overlap_copies
         with patch.object(fs_module, "device_support", return_value=support), \
                 patch.object(fs_module, "device_free_memory", return_value=1 << 30), \
                 patch(f"{module}.device_support", return_value=support), \
-                patch(f"{module}.agreed_slot_shape", return_value=ring):
+                patch(f"{module}.agreed_slot_shape", return_value=ring), \
+                patch(f"{module}.overlap_copies",
+                      side_effect=lambda free, files, agreed: copies(1 << 40, files, agreed)):
             yield
 
     @contextlib.contextmanager
@@ -1401,19 +1404,20 @@ class TestDistributedStreamer(unittest.TestCase):
                           recorded_join):
             yield before, joined
 
-    # One range a slot and three slots: up to three slots before the group, held until it is built.
+    # One range a slot and three slots, so a hold of 4 copies more slots out than the ring holds.
     THREE_SLOTS = AgreedRing(2048, 3, 2)
 
-    def test_2_overlap_direct_hands_over_what_its_ring_holds_before_the_group(self):
-        # Longer than the ring at every rank up to eight, so the held slots have to be sent and
-        # refilled; and shorter, so the stream ends while they are held.
-        for sizes, longer in (([2048] * 24, [2048] * 16), True), (([2048] * 2, [2048]), False):
-            with self.subTest(ranges=sum(map(len, sizes))):
-                self._direct_before_the_group(sizes, longer)
+    def test_2_overlap_direct_hands_over_its_hold_before_the_group(self):
+        # Longer than the hold at every rank up to eight, so the copies and the ring slot after
+        # them are sent while the ring goes on; and shorter, so the stream ends among the copies.
+        for hold in ("1", "4"):
+            for sizes, longer in (([2048] * 24, [2048] * 16), True), (([2048] * 2, [2048]), False):
+                with self.subTest(hold=hold, ranges=sum(map(len, sizes))):
+                    self._direct_before_the_group(sizes, longer, hold)
         if self.rank == 0:
             print(f"\n✅ Direct own slots before the group verified on all {self.world_size} ranks.")
 
-    def _direct_before_the_group(self, sizes, longer):
+    def _direct_before_the_group(self, sizes, longer, hold):
         requests = self._prepare_file_requests([{"size": sum(s), "chunks": s} for s in sizes])
         original = {}
         for req in requests:
@@ -1422,7 +1426,7 @@ class TestDistributedStreamer(unittest.TestCase):
 
         counts = collections.Counter()
         received = {req.id: [None] * len(req.sizes) for req in requests}
-        with patch.dict(os.environ, self.OVERLAP_ENV), \
+        with patch.dict(os.environ, {**self.OVERLAP_ENV, "RUNAI_STREAMER_OVERLAP_HOLD": hold}), \
                 self.sent_from_the_host(self.THREE_SLOTS), \
                 self.counted_before_the_group(counts) as (before, joined), \
                 self.recorded_order(hold_group_until=joined.is_set) as order:
@@ -1434,19 +1438,20 @@ class TestDistributedStreamer(unittest.TestCase):
                 mine = sum(len(fc.sizes) for fc in inner.rank_file_chunks_list)
                 if reads:
                     self.assertEqual(inner.file_streamer.requests_iterator.num_buffers, 3)
+                    self.assertEqual(inner.overlap_copies, int(hold) - 1)
                 for req_id, chunk_idx, tensor in streamer.get_chunks():
                     counts[(req_id, chunk_idx)] += 1
                     received[req_id][chunk_idx] = tensor.cpu().numpy().tobytes()
 
         if longer:
-            self.assertGreater(mine, 3, "this rank's share is longer than its ring")
-        self.assertEqual(before, [min(mine, 3)], "every slot the ring holds, or the whole share")
+            self.assertGreater(mine, 4, "this rank's share is longer than its hold")
+        self.assertEqual(before, [min(mine, int(hold))], "the whole hold, or the whole share")
         self.assertIn("create_group:builder", order)
         self.assertEqual(set(counts.values()), {1}, "a tensor came out twice")
         for req_id, chunks in received.items():
             self.assertEqual(original[req_id], b"".join(chunks))
 
-    def test_2_overlap_direct_falls_back_after_its_held_slots_were_handed_over(self):
+    def test_2_overlap_direct_falls_back_after_its_copied_slots_were_handed_over(self):
         requests = self._prepare_file_requests([{"size": 2048 * 24, "chunks": [2048] * 24}])
         with open(requests[0].path, "rb") as f:
             original = f.read()
@@ -1475,7 +1480,7 @@ class TestDistributedStreamer(unittest.TestCase):
                             counts[chunk_idx] += 1
                             chunks[chunk_idx] = tensor.cpu().numpy().tobytes()
                         self.assertFalse(streamer.is_distributed)
-            self.assertEqual(before, [min(mine, 3)])
+            self.assertEqual(before, [min(mine, 4)])
             self.assertEqual(set(counts.values()), {1}, "a tensor came out twice")
             self.assertEqual(b"".join(chunks), original)
         finally:

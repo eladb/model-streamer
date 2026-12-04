@@ -111,17 +111,11 @@ class DistributionSource(Protocol):
     a deadlock is worse than an error. A caller that wants the overlap must give the source a ring
     deep enough for it.
 
-    HOLDING is the exception, asked for by name: next_slot(hold=True) keeps the slots already out
-    and takes the next, up to hold_limit of them, and release() takes them back oldest first. A
-    source with a hold_limit of 1 cannot hold, and refuses as above.
-
     WHAT IS NOT GUARANTEED HERE: how many slots exist, or how long a source will block. Both belong
     to the ring an implementation was built with.
     """
 
-    hold_limit: int
-
-    def next_slot(self, hold: bool = False) -> Optional[Filled]:
+    def next_slot(self) -> Optional[Filled]:
         """The next slot to send, in layout order, or None when the stream is done.
 
         Blocks until it is ready to send."""
@@ -148,9 +142,7 @@ class EmptyDistributionSource:
     It is a source rather than a None, because the loop asks a source every round and a rank with
     nothing to send is not a rank with nothing to do."""
 
-    hold_limit = 1
-
-    def next_slot(self, hold: bool = False) -> Optional[Filled]:
+    def next_slot(self) -> Optional[Filled]:
         return None
 
     def release(self, filled: Filled, done: Any = None) -> None:
