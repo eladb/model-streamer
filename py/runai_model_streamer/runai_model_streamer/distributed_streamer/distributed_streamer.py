@@ -5,7 +5,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
-from typing import Any, Callable, Dict, List, Iterator, NamedTuple, Optional, Set, Tuple
+from collections import deque
+from typing import (Any, Callable, Deque, Dict, Iterable, List, Iterator, NamedTuple, Optional,
+                    Set, Tuple)
 import torch
 import torch.distributed as dist
 import copy
@@ -1823,30 +1825,49 @@ class _distributedStreamer:
 
         chunks_to_read = [self.total_chunks_to_read]
 
-        # The slot this rank is holding, in a cell so the finally below and the predicted loop -
-        # which is a generator of its own - name the same one.
-        outstanding = [None]
+        # The slots this rank is holding, oldest first, in a list so the finally below and the
+        # predicted loop - which is a generator of its own - name the same ones.
+        outstanding: List[Filled] = []
+        # Handed over before the group was taken and not sent yet, oldest first.
+        early: Deque[Filled] = deque()
+        # Set once a slot is held behind another. Giving several back would refill each of them,
+        # so the cleanup closes the source instead.
+        held_back = False
 
         try:
-            # RUNAI_STREAMER_OVERLAP_GROUP=1: this rank's first slot is handed over before the group
-            # is taken, and still held, because the peers receive it in the first round. Only one:
-            # every source holds one slot at a time.
-            early = None
+            # RUNAI_STREAMER_OVERLAP_GROUP=1: this rank's own slots are handed over while the group is
+            # still being built, and held, because the peers receive each one in its turn. The first
+            # always; then more while the build runs, as long as the source can hold them.
             if self._join_params is not None:
                 params, self._join_params = self._join_params, None
                 delivered: Set[Tuple[int, int]] = set()
-                if self.reading_from_storage:
-                    early = source.next_slot()
-                    outstanding[0] = early
-                    for row in (early.ranges if early is not None else []):
+                builder = self.builder
+                limit = source.hold_limit if builder is not None else 1
+                while (self.reading_from_storage and len(early) < limit
+                       and (not early or not builder.done())):
+                    if early:
+                        held_back = True
+                        filled = source.next_slot(hold=True)
+                    else:
+                        filled = source.next_slot()
+                    if filled is None:
+                        break
+                    early.append(filled)
+                    outstanding.append(filled)
+                    for row in filled.ranges:
                         delivered.add((row.file_id, row.range_index))
-                        view = early.memory[row.offset: row.offset + row.size]
+                        view = filled.memory[row.offset: row.offset + row.size]
                         yield row.file_id, row.range_index, self.own(view) if self.owned else view
+                if early:
+                    logger.debug(f"[RunAI Streamer][Distributed] Rank {self.original_group_rank}: "
+                                 f"handed over {len(early)} slot(s) of its own before taking the "
+                                 f"group")
                 try:
                     self.join_group(params)
                 except Exception as error:
                     # Closed, not released: a release resumes the ring, which reads another slot.
-                    outstanding[0] = None
+                    outstanding.clear()
+                    early.clear()
                     source.close()
                     if _distribution_is_lost():
                         raise GroupLost(delivered) from error
@@ -1862,10 +1883,13 @@ class _distributedStreamer:
 
             while chunks_to_read[0] > 0:
                 # --- Fill the send buffer ---
-                yield_own = early is None
-                filled = source.next_slot() if early is None else early
-                early = None
-                outstanding[0] = filled
+                yield_own = not early
+                if early:
+                    filled = early.popleft()
+                else:
+                    filled = source.next_slot()
+                    if filled is not None:
+                        outstanding.append(filled)
                 ranges = filled.ranges if filled else []
                 chunk_count_in_batch = len(ranges)
                 current_data_size = len(filled.memory) if filled else 0
@@ -1898,7 +1922,7 @@ class _distributedStreamer:
                 # views into it, so releasing earlier would let the next fill overwrite them.
                 if filled:
                     source.release(filled, self.slot_is_free(send_stream))
-                outstanding[0] = None
+                    del outstanding[0]
 
         except GroupLost:
             self.is_error = True
@@ -1926,13 +1950,22 @@ class _distributedStreamer:
             # NCCL's own. A slot nobody releases is never refilled, stream_predicted joins the send
             # it posted on the way out, and the slot is a torch allocation that NCCL recordStreams,
             # so the allocator will not hand that block to anyone else while the send reads it.
-            outstanding[0] = None
+            outstanding.clear()
             raise
         finally:
             # A FINALLY, because an exception from the broadcast leaves the slot held with no
             # other path back. A source the library refills is resumed BY the release, and the
             # event goes with it, so the pool can wait on that event instead of the whole stream.
-            if outstanding[0] is not None:
+            if outstanding and held_back:
+                outstanding.clear()
+                try:
+                    source.close()
+                except Exception:
+                    logger.exception(
+                        f"[RunAI Streamer][Distributed] rank {self.original_group_rank}: could not "
+                        f"close the stream its held slots came from"
+                    )
+            elif outstanding:
                 try:
                     # NO GUARD HERE, deliberately. Asking it again would re-raise whatever stopped
                     # the loop - a caller that moved streams fails the check at the release above,
@@ -2017,9 +2050,10 @@ class _distributedStreamer:
         return buffer.clone()
 
     def stream_predicted(self, source, received_buffer: torch.Tensor, send_stream,
-                         outstanding: List, early: Optional[Filled] = None) -> Iterator:
-        """Post one broadcast, then consume the one before it. `early` is this rank's first slot,
-        already handed over and held in outstanding: it is sent in its turn and not handed over again.
+                         outstanding: List, early: Iterable[Filled] = ()) -> Iterator:
+        """Post one broadcast, then consume the one before it. `early` are this rank's first slots,
+        already handed over and in outstanding, oldest first: each is sent in its turn and not handed
+        over again.
 
         A transfer runs while the caller is still working through the tensors of the slot before it.
         ONE turn of lookahead, not two: a second live post would need a second ring slot, and the
@@ -2055,6 +2089,7 @@ class _distributedStreamer:
         pending_event = None
         started = False
         receives = 0
+        unsent = deque(early)
 
         def consume(entry):
             """Wait for a posted transfer, hand its ranges over, and return the slot's event."""
@@ -2097,21 +2132,19 @@ class _distributedStreamer:
                         posted = None
 
                     handed_over = False
-                    if mine and early is not None:
-                        filled, early = early, None
-                        handed_over = True
-                        started = True
-                        self.check_fill_matches_prediction(rows, filled.ranges, filled.memory)
-                        buffer = filled.memory
-                        index = None
-                    elif mine:
+                    if mine:
                         if started:
                             source.release(outstanding[0], pending_event)
                             # CLEARED AS IT GOES BACK. next_slot below can raise, and the finally in
                             # get_chunks would otherwise hand the same slot back a second time.
-                            outstanding[0] = None
-                        filled = source.next_slot()
-                        outstanding[0] = filled
+                            del outstanding[0]
+                        if unsent:
+                            filled = unsent.popleft()
+                            handed_over = True
+                        else:
+                            filled = source.next_slot()
+                            if filled is not None:
+                                outstanding.append(filled)
                         started = True
                         self.check_fill_matches_prediction(rows, filled.ranges if filled else [],
                                                            filled.memory if filled else None)
@@ -2148,15 +2181,19 @@ class _distributedStreamer:
 
             if started:
                 source.release(outstanding[0], pending_event)
-                outstanding[0] = None
+                del outstanding[0]
 
             # THE NET UNDER THE WHOLE SCHEME. A peer reads these bytes at offsets it computed instead of
             # received, so a slot the ring filled and no rank expected is never sent, and the weights in
             # it go missing with nothing raised.
-            leftover = early if early is not None else source.next_slot()
+            if unsent:
+                leftover = unsent[0]
+            else:
+                leftover = source.next_slot()
+                if leftover is not None:
+                    # Held, so the finally in get_chunks hands it back instead of stranding the ring.
+                    outstanding.append(leftover)
             if leftover is not None:
-                # Held, so the finally in get_chunks hands it back instead of stranding the ring.
-                outstanding[0] = leftover
                 raise RuntimeError(
                     "the ring had a slot left that no rank predicted - the prediction and the stream "
                     "disagree about how much this rank reads"

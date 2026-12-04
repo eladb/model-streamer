@@ -403,5 +403,92 @@ class TestDirectSource(DirectSourceFixture, unittest.TestCase):
         self.assertIsNotNone(source.next_slot())
 
 
+class TestHoldingSlots(DirectSourceFixture, unittest.TestCase):
+    """next_slot(hold=True) keeps the slots already out, up to the ring's depth, and release()
+    takes them back oldest first. Five ranges, two to a slot: three slots."""
+
+    def expected(self):
+        expected = b""
+        for name in ("model0.bin", "model1.bin"):
+            with open(os.path.join(self.temp_dir, name), "rb") as handle:
+                expected += handle.read()
+        return expected
+
+    @staticmethod
+    def contents(filled):
+        memory = bytes(memoryview(filled.memory))
+        return b"".join(memory[r.offset:r.offset + r.size] for r in filled.ranges)
+
+    def test_it_holds_as_many_slots_as_the_ring_has_and_no_more(self):
+        source = DirectDistributionSource(self.streamer(buffers=3), ORIGINALS)
+        self.assertEqual(source.hold_limit, 3)
+
+        held = [source.next_slot(), source.next_slot(hold=True), source.next_slot(hold=True)]
+        with self.assertRaisesRegex(RuntimeError, "all 3 ring slot"):
+            source.next_slot(hold=True)
+
+        self.assertEqual(b"".join(self.contents(f) for f in held), self.expected(),
+                         "every held slot still holds what was read into it")
+        for filled in held:
+            source.release(filled, FakeEvent())
+        self.assertIsNone(source.next_slot())
+
+    def test_held_slots_go_back_oldest_first(self):
+        source = DirectDistributionSource(self.streamer(buffers=3), ORIGINALS)
+        first = source.next_slot()
+        second = source.next_slot(hold=True)
+
+        with self.assertRaisesRegex(RuntimeError, "oldest first"):
+            source.release(second, FakeEvent())
+
+        source.release(first, FakeEvent())
+        source.release(second, FakeEvent())
+
+    def test_a_ring_shallower_than_the_stream_refills_the_slots_given_back(self):
+        streamer = self.streamer(buffers=2)
+        source = DirectDistributionSource(streamer, ORIGINALS)
+        first = source.next_slot()
+        got = self.contents(first)
+        second = source.next_slot(hold=True)
+        got += self.contents(second)
+
+        source.release(first, FakeEvent())
+        self.assertEqual(streamer.held_requests, {})
+        source.release(second, FakeEvent())
+        while True:
+            filled = source.next_slot()
+            if filled is None:
+                break
+            got += self.contents(filled)
+            source.release(filled, FakeEvent())
+
+        self.assertEqual(got, self.expected())
+
+    def test_holding_past_the_end_of_the_stream(self):
+        """The slots already held still go back, and the stream stays over."""
+        streamer = self.streamer(buffers=4)
+        source = DirectDistributionSource(streamer, ORIGINALS)
+        held = [source.next_slot(), source.next_slot(hold=True), source.next_slot(hold=True)]
+        self.assertIsNone(source.next_slot(hold=True))
+
+        last = FakeEvent()
+        for filled in held[:-1]:
+            source.release(filled, FakeEvent())
+        source.release(held[-1], last)
+        self.assertIsNone(source.next_slot())
+        self.assertEqual(streamer.held_requests, {})
+        self.assertIs(streamer._clone_event, last)
+
+    def test_close_forgets_the_held_slots(self):
+        streamer = self.streamer(buffers=3)
+        source = DirectDistributionSource(streamer, ORIGINALS)
+        source.next_slot()
+        source.next_slot(hold=True)
+
+        source.close()
+        self.assertEqual((streamer.held_requests, streamer.live_requests), ({}, {}))
+        self.assertIsNone(source.next_slot())
+
+
 if __name__ == "__main__":
     unittest.main()

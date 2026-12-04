@@ -11,12 +11,14 @@ describe them: the offsets come from the ring, and the ids are converted to the 
 """
 
 from __future__ import annotations
-from typing import Any, Dict, List, Optional, Tuple
+from collections import deque
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from runai_model_streamer.distributed_streamer.distribution_source import (
     Filled,
     SlotRange,
 )
+from runai_model_streamer.file_streamer.file_streamer import HOLD
 
 
 class DirectDistributionSource:
@@ -26,6 +28,10 @@ class DirectDistributionSource:
     to give out; next_slot() refuses rather than overwriting. The overlap still happens, in the ring
     behind it: releasing a slot lets the library refill it while the collective for the previous one
     is still running.
+
+    UNLESS THE CALLER HOLDS THEM. next_slot(hold=True) keeps the slots already out and takes the
+    next, up to hold_limit - the ring's depth - and release() then takes them back oldest first.
+    Nothing is refilled while a slot is held, so holding every slot stops the reads.
 
     RELEASE DOES THE WORK. Resuming the generator is what hands the event to the ring, so release()
     resumes it there and then and keeps whatever comes back for the next next_slot(). Deferring that
@@ -58,51 +64,76 @@ class DirectDistributionSource:
         # HELD, not re-read. stream_files builds a new ring, and asking the streamer later would
         # subtract a new pool's address from this request's destinations - wrong offsets, no error.
         self._ring = ring
+        self._file_streamer = file_streamer
         self._slots = file_streamer.get_slots()
         self._originals = originals
+        self.hold_limit = ring.num_buffers
 
-        self._ready: Optional[Filled] = None
-        self._out: Optional[Filled] = None
+        self._ready: Optional[Tuple[Filled, Any]] = None
+        # Handed out and not yet released, oldest first, each with its request.
+        self._out: Deque[Tuple[Filled, Any]] = deque()
+        # The newest slot while get_slots is parked on it. Every older one is held by the streamer.
+        self._parked: Optional[Filled] = None
         self._ended = False
 
-    def next_slot(self) -> Optional[Filled]:
-        if self._out is not None:
-            raise RuntimeError(
-                "next_slot() while a slot is out; this source holds one slot, so it must be "
-                "released first"
-            )
+    def next_slot(self, hold: bool = False) -> Optional[Filled]:
+        if self._out:
+            if not hold:
+                raise RuntimeError(
+                    "next_slot() while a slot is out; this source holds one slot, so it must be "
+                    "released first"
+                )
+            if len(self._out) >= self.hold_limit:
+                raise RuntimeError(
+                    f"next_slot(hold=True) with all {self.hold_limit} ring slot(s) out: none can be "
+                    f"refilled until one is released"
+                )
         if self._ended:
             return None
 
-        if self._ready is None:
+        if self._out:
+            self._parked = None
+            taken = self._resume(HOLD)
+        elif self._ready is not None:
+            taken, self._ready = self._ready, None
+        else:
             # Only the first call gets here: every later one was served by a release.
-            self._ready = self._resume(None)
-            if self._ready is None:
-                return None
+            taken = self._resume(None)
+        if taken is None:
+            return None
 
-        filled, self._ready = self._ready, None
-        self._out = filled
-        return filled
+        self._out.append(taken)
+        self._parked = taken[0]
+        return taken[0]
 
     def release(self, filled: Filled, done: Any = None) -> None:
-        if self._out is None:
+        if not self._out:
             raise RuntimeError("release() with no slot out; a slot is released once")
-        if filled is not self._out:
+        oldest, request = self._out[0]
+        if filled is not oldest:
             # Letting it through would resume the ring for a slot the caller is not finished with,
             # and hand the event meant for an older slot to the one being refilled.
-            raise RuntimeError("release() of a slot this source did not just hand out")
+            raise RuntimeError("release() of a slot this source did not just hand out"
+                               if len(self._out) == 1 else
+                               "release() out of order: held slots are given back oldest first")
 
-        self._out = None
-        self._ready = self._resume(done)
+        self._out.popleft()
+        if filled is self._parked:
+            self._parked = None
+            self._ready = self._resume(done)
+        else:
+            self._file_streamer.release_held(request, done)
 
     def close(self) -> None:
         """End the stream without resuming the ring: the generator's own cleanup drains it."""
-        self._out = None
+        self._out.clear()
+        self._parked = None
         self._ready = None
         self._ended = True
         self._slots.close()
+        self._file_streamer.drop_held()
 
-    def _resume(self, event: Any) -> Optional[Filled]:
+    def _resume(self, event: Any) -> Optional[Tuple[Filled, Any]]:
         """Give the generator the event and take whatever it offers next."""
         try:
             request, memory = self._slots.send(event)
@@ -110,7 +141,7 @@ class DirectDistributionSource:
             self._ended = True
             return None
 
-        return Filled(memory=memory, ranges=self._describe(request))
+        return Filled(memory=memory, ranges=self._describe(request)), request
 
     def _describe(self, request: Any) -> List[SlotRange]:
         """The ranges in this slot, in the caller's numbering and in layout order."""

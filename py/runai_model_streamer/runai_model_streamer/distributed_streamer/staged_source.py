@@ -25,10 +25,11 @@ class StagedDistributionSource:
     """Copies ranges from a host ring into one send buffer.
 
     ONE buffer, so one slot is out at a time. The interface allows a deeper source and this is not
-    one: next_slot() refuses while a slot is out rather than overwriting it.
+    one: next_slot() refuses while a slot is out rather than overwriting it, held or not.
     """
 
     DEPTH = 1
+    hold_limit = 1
 
     def __init__(
         self,
@@ -55,7 +56,7 @@ class StagedDistributionSource:
         self._exhausted = False
         self._out = False
 
-    def next_slot(self) -> Optional[Filled]:
+    def next_slot(self, hold: bool = False) -> Optional[Filled]:
         if self._out:
             raise RuntimeError(
                 "next_slot() while a slot is out; this source has one buffer, so the slot must be "

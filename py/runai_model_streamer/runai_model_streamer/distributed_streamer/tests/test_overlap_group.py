@@ -725,12 +725,15 @@ class TestTheOuterStream(unittest.TestCase):
 
 
 class FakeSource:
-    def __init__(self, fills):
+    def __init__(self, fills, hold_limit=1):
         self.fills = list(fills)
+        self.hold_limit = hold_limit
         self.closed = False
         self.released = []
+        self.holds = 0
 
-    def next_slot(self):
+    def next_slot(self, hold=False):
+        self.holds += hold
         return self.fills.pop(0) if self.fills else None
 
     def release(self, filled, done=None):
@@ -740,11 +743,23 @@ class FakeSource:
         self.closed = True
 
 
+class FakeBuilder:
+    """A group build that finishes once it has been asked `polls_left` times."""
+
+    def __init__(self, polls_left):
+        self.polls_left = polls_left
+
+    def done(self):
+        self.polls_left -= 1
+        return self.polls_left < 0
+
+
 ROWS = [SlotRange(4, 0, 0, 3), SlotRange(4, 1, 3, 2)]
 
 
-def early_fill():
-    return Filled(memory=torch.arange(5, dtype=torch.uint8), ranges=ROWS)
+def early_fill(first=0):
+    rows = [SlotRange(4, first, 0, 3), SlotRange(4, first + 1, 3, 2)]
+    return Filled(memory=torch.arange(5, dtype=torch.uint8), ranges=rows)
 
 
 class TestTheFirstSlotIsHandedOverBeforeTheGroup(unittest.TestCase):
@@ -768,7 +783,7 @@ class TestTheFirstSlotIsHandedOverBeforeTheGroup(unittest.TestCase):
         return streamer
 
     @contextlib.contextmanager
-    def patched(self, join=None):
+    def patched(self, join=None, predicted_raises=None):
         staging = (torch.zeros(16, dtype=torch.uint8), torch.zeros(16, dtype=torch.uint8),
                    torch.zeros(4, 4, dtype=torch.int64), torch.zeros(4, 4, dtype=torch.int64))
 
@@ -777,8 +792,10 @@ class TestTheFirstSlotIsHandedOverBeforeTheGroup(unittest.TestCase):
             if join is not None:
                 raise join
 
-        def predicted(streamer, source, received, send_stream, outstanding, early=None):
-            self.events.append(("predicted", early, outstanding[0]))
+        def predicted(streamer, source, received, send_stream, outstanding, early=()):
+            self.events.append(("predicted", tuple(early), tuple(outstanding)))
+            if predicted_raises is not None:
+                raise predicted_raises
             return iter(())
 
         def broadcast(streamer, chunks_to_read, *args, yield_own=True):
@@ -801,11 +818,11 @@ class TestTheFirstSlotIsHandedOverBeforeTheGroup(unittest.TestCase):
 
     def test_direct_the_slot_reaches_the_caller_before_the_group_and_the_send_after(self):
         streamer = self.streamer(sends_directly=True)
+        early = self.source.fills[0]
         with self.patched():
             self.consume(streamer)
-        early = self.events[3][1]
         self.assertEqual(self.events, [("tensor", 4, 0, bytes([0, 1, 2])), ("tensor", 4, 1, bytes([3, 4])),
-                                       "join", ("predicted", early, early)])
+                                       "join", ("predicted", (early,), (early,))])
         self.assertEqual(early.ranges, ROWS)
         self.assertIsNone(streamer._join_params)
 
@@ -820,7 +837,7 @@ class TestTheFirstSlotIsHandedOverBeforeTheGroup(unittest.TestCase):
         streamer = self.streamer(sends_directly=True, reading=False)
         with self.patched():
             self.consume(streamer)
-        self.assertEqual(self.events, ["join", ("predicted", None, None)])
+        self.assertEqual(self.events, ["join", ("predicted", (), ())])
 
     def test_a_lost_group_closes_the_source_and_says_what_was_handed_over(self):
         streamer = self.streamer(sends_directly=True)
@@ -847,6 +864,92 @@ class TestTheFirstSlotIsHandedOverBeforeTheGroup(unittest.TestCase):
         with self.patched():
             self.consume(streamer)
         self.assertEqual(self.events, [("broadcast", True)])
+
+
+class TestOwnSlotsKeepComingWhileTheGroupIsBuilt(unittest.TestCase):
+    """While the build runs, a rank keeps handing over its own slots, holding each, up to as many as
+    its source can hold. Then it takes the group, and the peers receive every held slot in its turn."""
+
+    tensors = TestTheFirstSlotIsHandedOverBeforeTheGroup.consume
+    patched = TestTheFirstSlotIsHandedOverBeforeTheGroup.patched
+
+    def streamer(self, fills, hold_limit, builder):
+        streamer = TestTheFirstSlotIsHandedOverBeforeTheGroup.streamer(self, sends_directly=True)
+        streamer.predicted = [[fill.ranges for fill in fills]]
+        streamer.builder = builder
+        self.fills = list(fills)
+        self.source = FakeSource(fills, hold_limit=hold_limit)
+        return streamer
+
+    def handed_over(self):
+        return [event[2] for event in self.events if event[0] == "tensor"]
+
+    def test_it_stops_at_the_slots_its_source_can_hold(self):
+        fills = [early_fill(2 * i) for i in range(4)]
+        streamer = self.streamer(fills, hold_limit=3, builder=FakeBuilder(polls_left=10))
+        with self.patched():
+            self.tensors(streamer)
+
+        held = tuple(fills[:3])
+        self.assertEqual(self.handed_over(), list(range(6)), "three slots of two tensors each")
+        self.assertEqual(self.events[6:], ["join", ("predicted", held, held)])
+        self.assertEqual(self.source.holds, 2, "each slot after the first is asked for held")
+        self.assertEqual(self.source.fills, [fills[3]], "the fourth waits for the exchange")
+
+    def test_it_stops_once_the_group_is_built(self):
+        fills = [early_fill(2 * i) for i in range(4)]
+        streamer = self.streamer(fills, hold_limit=4, builder=FakeBuilder(polls_left=1))
+        with self.patched():
+            self.tensors(streamer)
+
+        held = tuple(fills[:2])
+        self.assertEqual(self.handed_over(), list(range(4)))
+        self.assertEqual(self.events[4:], ["join", ("predicted", held, held)])
+
+    def test_it_stops_where_the_stream_ends(self):
+        fills = [early_fill(0), early_fill(2)]
+        streamer = self.streamer(fills, hold_limit=4, builder=FakeBuilder(polls_left=10))
+        with self.patched():
+            self.tensors(streamer)
+
+        held = tuple(fills)
+        self.assertEqual(self.handed_over(), list(range(4)))
+        self.assertEqual(self.events[4:], ["join", ("predicted", held, held)])
+
+    def test_with_nothing_building_the_group_only_the_first_slot_comes_first(self):
+        """join_group then creates the group itself, on this thread, so nothing else is held."""
+        fills = [early_fill(0), early_fill(2)]
+        streamer = self.streamer(fills, hold_limit=4, builder=None)
+        with self.patched():
+            self.tensors(streamer)
+
+        self.assertEqual(self.handed_over(), [0, 1])
+        self.assertEqual(self.events[2:], ["join", ("predicted", (fills[0],), (fills[0],))])
+        self.assertEqual(self.source.holds, 0)
+
+    def test_a_lost_group_says_every_tensor_that_was_handed_over(self):
+        fills = [early_fill(2 * i) for i in range(3)]
+        streamer = self.streamer(fills, hold_limit=3, builder=FakeBuilder(polls_left=10))
+        with self.patched(join=RuntimeError("group creation timed out")), \
+                patch.object(module, "_distribution_is_lost", return_value=True):
+            with self.assertRaises(GroupLost) as caught:
+                self.tensors(streamer)
+
+        self.assertEqual(caught.exception.delivered, {(4, i) for i in range(6)})
+        self.assertTrue(self.source.closed)
+        self.assertEqual(self.source.released, [], "a release would have the ring read another slot")
+
+    def test_a_failure_after_the_group_closes_the_source_instead_of_giving_slots_back(self):
+        """Giving several held slots back would refill each, reading further into a stream that
+        is ending."""
+        fills = [early_fill(2 * i) for i in range(3)]
+        streamer = self.streamer(fills, hold_limit=3, builder=FakeBuilder(polls_left=10))
+        with self.patched(predicted_raises=RuntimeError("the first broadcast failed")):
+            with self.assertRaisesRegex(RuntimeError, "first broadcast failed"):
+                self.tensors(streamer)
+
+        self.assertTrue(self.source.closed)
+        self.assertEqual(self.source.released, [])
 
 
 class TestALostGroupFallsBackWithoutHandingOverTwice(unittest.TestCase):
