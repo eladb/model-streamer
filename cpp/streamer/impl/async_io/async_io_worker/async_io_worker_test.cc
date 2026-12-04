@@ -2571,16 +2571,25 @@ Workload prefill_workload(const Fixture & fixture, common::Device device, size_t
     return out;
 }
 
-bool pinned_off(const std::shared_ptr<device::MockDevice> & device, std::thread::id thread)
+bool pinned_on(const std::shared_ptr<device::MockDevice> & device, std::thread::id thread)
 {
     for (const auto & caller : device->host_alloc_threads)
     {
         if (caller == thread)
         {
-            return false;
+            return true;
         }
     }
-    return true;
+    return false;
+}
+
+template <typename Predicate>
+void wait_until(Predicate done)
+{
+    for (unsigned i = 0; i < 5000 && !done(); ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
 }
 
 } // namespace
@@ -2610,7 +2619,7 @@ TEST(AsyncIoWorkerPrepin, Without_Prepin_A_Prefill_Pins_Nothing)
     {
         EXPECT_EQ(r.ret, common::ResponseCode::Success);
     }
-    EXPECT_FALSE(pinned_off(mock->opened(0), std::this_thread::get_id())) << "pinned on the first take, as before";
+    EXPECT_TRUE(pinned_on(mock->opened(0), std::this_thread::get_id())) << "pinned on the first take";
 }
 
 // The prefill runs before any read: the reads that follow find their buffers pinned, and none of the
@@ -2625,10 +2634,7 @@ TEST(AsyncIoWorkerPrepin, A_Prefill_Pins_Before_The_First_Read_Off_The_Submittin
 
     driver.execute(prefill_workload(fixture, common::Device::cuda(0), 3 * ChunkSize));
 
-    for (unsigned i = 0; i < 5000 && driver.worker.staging_buffers() < 3; ++i)
-    {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    wait_until([&]() { return driver.worker.staging_buffers() >= 3; });
     ASSERT_EQ(driver.worker.staging_buffers(), 3u) << "three chunks to read, three buffers pinned";
 
     const auto device = mock->opened(0);
@@ -2650,7 +2656,7 @@ TEST(AsyncIoWorkerPrepin, A_Prefill_Pins_Before_The_First_Read_Off_The_Submittin
     EXPECT_EQ(fixture.got_at(0, 3 * ChunkSize), fixture.expected_at(0, 3 * ChunkSize));
 
     EXPECT_EQ(device->host_allocs, allocs) << "a read pinned what the prefill had";
-    EXPECT_TRUE(pinned_off(device, std::this_thread::get_id()));
+    EXPECT_FALSE(pinned_on(device, std::this_thread::get_id()));
 }
 
 // A request smaller than the window pins only what it reads, not the window.
@@ -2664,10 +2670,7 @@ TEST(AsyncIoWorkerPrepin, A_Prefill_Is_Capped_By_What_The_Request_Reads)
 
     driver.execute(prefill_workload(fixture, common::Device::cuda(0), 2 * ChunkSize - 1));
 
-    for (unsigned i = 0; i < 5000 && driver.worker.staging_buffers() < 2; ++i)
-    {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    wait_until([&]() { return driver.worker.staging_buffers() >= 2; });
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     EXPECT_EQ(driver.worker.staging_buffers(), 2u);
 }
@@ -2694,10 +2697,7 @@ TEST(AsyncIoWorkerPrepin, A_Prefill_Drops_Its_Token_Once_Its_Pins_Are_Done)
     driver.execute(std::move(first));
     driver.execute(std::move(second));
 
-    for (unsigned i = 0; i < 5000 && !(first_watch.expired() && second_watch.expired()); ++i)
-    {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    wait_until([&]() { return first_watch.expired() && second_watch.expired(); });
     EXPECT_TRUE(first_watch.expired());
     EXPECT_TRUE(second_watch.expired());
     EXPECT_EQ(driver.worker.staging_buffers(), 3u) << "dropped before the pins were done, or pinned twice";
@@ -2732,10 +2732,7 @@ TEST(AsyncIoWorkerPrepin, A_Prefill_Of_Unknown_Size_Pins_The_Window)
 
     driver.execute(prefill_workload(fixture, common::Device::cuda(0), 0));
 
-    for (unsigned i = 0; i < 5000 && driver.worker.staging_buffers() < 10; ++i)
-    {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    wait_until([&]() { return driver.worker.staging_buffers() >= 10; });
     EXPECT_EQ(driver.worker.staging_buffers(), 10u) << "the window and the copies behind it";
 }
 
@@ -2751,10 +2748,7 @@ TEST(AsyncIoWorkerPrepin, A_Prefill_Stops_At_The_Configured_Buffers)
 
     driver.execute(prefill_workload(fixture, common::Device::cuda(0), 0));
 
-    for (unsigned i = 0; i < 5000 && driver.worker.staging_buffers() < 2; ++i)
-    {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    wait_until([&]() { return driver.worker.staging_buffers() >= 2; });
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     ASSERT_EQ(driver.worker.staging_buffers(), 2u);
 
@@ -2805,7 +2799,7 @@ TEST(AsyncIoWorkerPrepin, The_First_Device_Workload_Starts_A_Prefill)
     EXPECT_EQ(fixture.got_at(0, 3 * ChunkSize), fixture.expected_at(0, 3 * ChunkSize));
 
     EXPECT_EQ(driver.worker.staging_buffers(), 3u);
-    EXPECT_TRUE(pinned_off(mock->opened(0), std::this_thread::get_id()));
+    EXPECT_FALSE(pinned_on(mock->opened(0), std::this_thread::get_id()));
 }
 
 // Host destinations have no staging pool to fill, so prepin changes nothing for them.

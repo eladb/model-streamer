@@ -416,6 +416,7 @@ TEST_F(DeviceWriterClientTest, Dropping_The_Client_During_A_Prefill_Returns_Ever
     {
         DeviceWriterClient client(_writer, geometry(Buffer), 64);
         ASSERT_EQ(client.prefill(common::Device::cuda(0), 64), common::ResponseCode::Success);
+        ASSERT_TRUE(eventually([&]() { return _backend->opened(0)->host_allocs.load() > 0; }));
     }
 
     const auto device = _backend->opened(0);

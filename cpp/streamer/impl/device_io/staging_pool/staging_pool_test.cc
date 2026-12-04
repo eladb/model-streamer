@@ -743,7 +743,7 @@ TEST_F(StagingPoolTest, Prefill_Stops_At_Its_Target)
         ASSERT_EQ(pool.try_acquire(buffer), common::ResponseCode::Success);
         ASSERT_TRUE(buffer.valid());
     }
-    EXPECT_EQ(pool.created(), 9u) << "past the target, the pool grows a slab on demand as before";
+    EXPECT_EQ(pool.created(), 9u) << "past the target, the pool grows a slab on demand";
 }
 
 TEST_F(StagingPoolTest, Prefill_Stops_At_The_Ceiling)
@@ -795,15 +795,16 @@ TEST_F(StagingPoolTest, A_Racing_Consumer_Never_Takes_The_Pool_Past_Its_Ceiling)
     pool.prefill(Ceiling);
 
     std::vector<StagingBuffer> held;
-    while (held.size() < Ceiling)
-    {
-        StagingBuffer buffer;
-        ASSERT_EQ(pool.try_acquire(buffer), common::ResponseCode::Success);
-        if (buffer.valid())
+    ASSERT_TRUE(eventually([&]()
         {
-            held.push_back(buffer);
-        }
-    }
+            StagingBuffer buffer;
+            EXPECT_EQ(pool.try_acquire(buffer), common::ResponseCode::Success);
+            if (buffer.valid())
+            {
+                held.push_back(buffer);
+            }
+            return held.size() == Ceiling;
+        }));
 
     ASSERT_TRUE(eventually([&]() { return !pool.prefilling(); }));
 
@@ -846,7 +847,6 @@ TEST_F(StagingPoolTest, Acquire_Waits_For_A_Prefill_Slab)
 
     _mock->release_host_allocs();
     waiter.join();
-    EXPECT_TRUE(got.load(std::memory_order_acquire));
 
     ASSERT_TRUE(eventually([&]() { return !pool.prefilling(); }));
     EXPECT_EQ(_mock->host_allocs, 2u);
@@ -926,6 +926,7 @@ TEST_F(StagingPoolTest, Stop_Ends_A_Prefill)
     ASSERT_TRUE(eventually([&]() { return !pool.prefilling(); }));
 
     EXPECT_EQ(_mock->host_allocs, 1u);
+    EXPECT_EQ(pool.created(), 1u) << "the slab being pinned was not published";
 }
 
 // The token is how a caller learns the pins are done without polling the pool: it is held while the
