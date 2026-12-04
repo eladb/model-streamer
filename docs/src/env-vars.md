@@ -157,10 +157,10 @@ Pins the first staging buffers of a load into a GPU before its first data read.
 A read from a file system into a GPU goes through pinned host staging buffers. Without this
 setting, each asynchronous reader pins its buffers one at a time, as its reads need them, on the
 thread that submits those reads. Set to `1`, `SafetensorsStreamer` asks the readers to pin their
-buffers once it has read the safetensors headers, before it sets up distributed streaming and
-reads the data. One helper thread per reader pins them meanwhile, so the first data reads find
-buffers ready. It waits 1 ms between buffers, so the process's other CUDA calls are not held up
-behind the whole fill.
+buffers before it reads the data: once it has read the safetensors headers, or, for a distributed
+load, where [RUNAI_STREAMER_PREPIN_ORDER](#runai_streamer_prepin_order) places it. One helper
+thread per reader pins them meanwhile, so the first data reads find buffers ready. It waits 1 ms
+between buffers, so the process's other CUDA calls are not held up behind the whole fill.
 
 It also changes how every staging buffer is pinned, including those pinned on demand. Each is
 mapped on a huge-page boundary, faulted in, and then registered with the CUDA driver (`cuMemHostRegister`),
@@ -205,6 +205,26 @@ Positive integer value. `0` is read as `1`.
 #### Default value
 
 Unset (the whole window)
+
+### RUNAI_STREAMER_PREPIN_ORDER
+
+When a distributed load starts pinning, relative to building the distribution group and its NCCL
+(or XCCL) communicator, with [RUNAI_STREAMER_PREPIN](#runai_streamer_prepin) set to `1`. Read only
+then. A process that registers host memory while it builds a communicator may slow down both.
+
+#### Values accepted
+
+- `before` - before the safetensors headers are read. The group is built once the pins are done, or
+  after 2 seconds if they are not.
+- `with` - after the headers, while the group is built.
+- `after` - once the group is built. The reads wait for the group too, even under
+  [RUNAI_STREAMER_OVERLAP_GROUP](#runai_streamer_overlap_group).
+
+Any other value is read as `before`, with a warning.
+
+#### Default value
+
+`before`
 
 ### RUNAI_STREAMER_CHUNK_BYTESIZE
 
@@ -654,16 +674,20 @@ String `0` or `1`
 
 ### RUNAI_STREAMER_OVERLAP_GROUP
 
-Starts each rank's own reads before the distribution group is created, under distributed streaming.
+Builds the distribution group while each rank reads its own share, under distributed streaming.
 
 Without this setting, the ranks create the distribution group and run its first collective, which
-builds the NCCL (or XCCL) communicator, before any rank reads its share of the files. Set to `1`, the
-ranks agree the smallest free device memory over the gloo group that discovered the local ranks,
-each rank starts reading its share into its ring, and the group and its communicator are built
-while those reads run. Only the exchange of tensors between the ranks waits for the group.
+builds the NCCL (or XCCL) communicator, before any rank reads its share of the files. Set to `1`,
+each rank builds the group and its communicator on a thread of its own, from the start of
+`SafetensorsStreamer.stream_files`, before the safetensors headers are read. The ranks agree the
+smallest free device memory over the gloo group that discovered the local ranks, and each rank
+starts reading its share into its ring. Its first slot of tensors goes to the caller as soon as it
+is read, without waiting for the group. Only the exchange of tensors between the ranks waits for
+the group, and the rank's later tensors come out with that exchange, in turn.
 
-If the group cannot be created, the rank waits for the reads it started and streams the whole load
-without distribution, as it does when creation fails without this setting.
+If the group cannot be created, the rank waits for the reads it started and streams the rest of
+the load without distribution, leaving out the tensors it already handed over. Without this
+setting a rank that cannot create the group streams the whole load without distribution.
 
 #### Values accepted
 
