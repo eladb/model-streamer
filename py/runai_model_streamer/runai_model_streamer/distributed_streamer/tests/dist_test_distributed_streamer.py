@@ -599,9 +599,10 @@ class TestDistributedStreamer(unittest.TestCase):
             def __init__(self, inner):
                 built.append(self)
                 self._inner = inner
+                self.hold_limit = inner.hold_limit
 
-            def next_slot(self):
-                return self._inner.next_slot()
+            def next_slot(self, hold=False):
+                return self._inner.next_slot(hold)
 
             def release(self, filled, done=None):
                 releases.append(done)
