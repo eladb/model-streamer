@@ -799,8 +799,9 @@ class TestTheFirstSlotIsHandedOverBeforeTheGroup(unittest.TestCase):
         staging = (torch.zeros(16, dtype=torch.uint8), torch.zeros(16, dtype=torch.uint8),
                    torch.zeros(4, 4, dtype=torch.int64), torch.zeros(4, 4, dtype=torch.int64))
 
-        def joined(streamer, params):
+        def joined(streamer, params, settle=None):
             self.events.append("join")
+            self.settle_at_join = settle
             if join is not None:
                 raise join
 
@@ -1017,6 +1018,55 @@ class TestOwnSlotsKeepComingWhileTheGroupIsBuilt(unittest.TestCase):
 
         self.assertEqual(self.source.settled, 1)
         self.assertEqual(self.source.released, [])
+        self.assertIsNone(streamer.reading_ahead)
+
+    def test_a_failed_join_is_given_the_read_to_settle_before_it_drains(self):
+        fills = [early_fill(2 * i) for i in range(3)]
+        streamer = self.streamer(fills, copies=3, builder=FakeBuilder(polls_left=10))
+        with self.patched():
+            self.tensors(streamer)
+        self.assertEqual(self.settle_at_join, self.source.settle)
+
+    def test_leaving_with_the_stream_suspended_settles_its_read_before_the_teardown(self):
+        fills = [early_fill(2 * i) for i in range(3)]
+        streamer = self.streamer(fills, copies=3, builder=FakeBuilder(polls_left=10))
+        with self.patched():
+            chunks = streamer.get_chunks()
+            next(chunks)
+            self.assertIs(streamer.reading_ahead, self.source)
+            streamer.__exit__(None, None, None)
+        self.assertEqual(self.source.settled, 1)
+        self.assertIsNone(streamer.reading_ahead)
+        chunks.close()
+
+
+class TestAFailedJoinSettlesTheReadAheadFirst(unittest.TestCase):
+    """join_group drains the file streamer when it fails, and a read release_ahead() started may
+    still be driving that streamer from its own thread."""
+
+    def test_the_read_is_settled_before_the_drain(self):
+        streamer = _distributedStreamer(MagicMock())
+        calls = []
+        streamer.file_streamer.drain_live_submissions.side_effect = lambda: calls.append("drain")
+        builder = MagicMock()
+        builder.adopt.side_effect = RuntimeError("the build failed")
+        streamer.builder = builder
+        with self.assertRaisesRegex(RuntimeError, "build failed"):
+            streamer.join_group(_distributedStreamerParams(), lambda: calls.append("settle"))
+        self.assertEqual(calls, ["settle", "drain"])
+
+    def test_a_failed_read_does_not_hide_the_join_failure(self):
+        streamer = _distributedStreamer(MagicMock())
+        builder = MagicMock()
+        builder.adopt.side_effect = RuntimeError("the build failed")
+        streamer.builder = builder
+
+        def settle():
+            raise OSError("the read failed")
+
+        with self.assertRaisesRegex(RuntimeError, "build failed"):
+            streamer.join_group(_distributedStreamerParams(), settle)
+        streamer.file_streamer.drain_live_submissions.assert_called_once_with()
 
 
 class TestHowManySlotsAreCopied(unittest.TestCase):

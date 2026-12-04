@@ -1395,10 +1395,10 @@ class TestDistributedStreamer(unittest.TestCase):
         joined = threading.Event()
         join = distributed_streamer_module._distributedStreamer.join_group
 
-        def recorded_join(inner, params):
+        def recorded_join(inner, params, settle=None):
             before.append(sum(counts.values()))
             joined.set()
-            return join(inner, params)
+            return join(inner, params, settle)
 
         with patch.object(distributed_streamer_module._distributedStreamer, "join_group",
                           recorded_join):
@@ -1480,7 +1480,7 @@ class TestDistributedStreamer(unittest.TestCase):
                             counts[chunk_idx] += 1
                             chunks[chunk_idx] = tensor.cpu().numpy().tobytes()
                         self.assertFalse(streamer.is_distributed)
-            self.assertEqual(before, [min(mine, 4)])
+            self.assertEqual(before, [min(mine, distributed_streamer_module.overlap_hold())])
             self.assertEqual(set(counts.values()), {1}, "a tensor came out twice")
             self.assertEqual(b"".join(chunks), original)
         finally:

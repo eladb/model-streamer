@@ -1204,6 +1204,9 @@ class _distributedStreamer:
         self.slot_shape = None
         self.receive_buffers = 0
         self.overlap_copies = 0
+        # The direct source of the stream under way, which may be reading its next slot on a thread
+        # of its own.
+        self.reading_ahead: Optional[DirectDistributionSource] = None
         self.rank_file_chunks_list = {} # post Partitioning FileChunks to be streamed by this rank
         self.rank_dicts_map = {} # maps post partitioning FileChunks.id and chunk index to the original FileChunks.id and chunk index and chunk size
         self.total_chunks_to_read = 0
@@ -1233,6 +1236,14 @@ class _distributedStreamer:
 
     def __exit__(self, exc_type: any, exc_value: any, traceback: any) -> None:
         self._join_params = None
+        source, self.reading_ahead = self.reading_ahead, None
+        if source is not None:
+            # A caller can leave with get_chunks suspended, and the file streamer is torn down next.
+            try:
+                source.settle()
+            except Exception:
+                logger.debug("[RunAI Streamer][Distributed] the read of the next slot failed while "
+                             "the streamer was closing", exc_info=True)
         builder, self.builder = self.builder, None
         if builder is not None:
             # Taken even by a load that streamed plainly, so the barrier below meets the peers that
@@ -1716,9 +1727,12 @@ class _distributedStreamer:
             )
         self.reading_from_storage = True
 
-    def join_group(self, params: _distributedStreamerParams) -> None:
+    def join_group(self, params: _distributedStreamerParams,
+                   settle: Optional[Callable[[], None]] = None) -> None:
         """Takes the group built ahead - or creates it, where nothing built one - checks that it
-        places this rank where its share was cut for, and runs the first collective on it."""
+        places this rank where its share was cut for, and runs the first collective on it. settle
+        joins a read still running on another thread, and is called before the streamer is drained
+        on a failure."""
         try:
             started = timer()
             builder, self.builder = self.builder, None
@@ -1745,6 +1759,12 @@ class _distributedStreamer:
             # landing, so they are waited out before this stream is abandoned.
             self.is_error = True
             self.reading_from_storage = False
+            if settle is not None:
+                try:
+                    settle()
+                except Exception:
+                    logger.debug("[RunAI Streamer][Distributed] the read of the next slot failed "
+                                 "while the group was lost", exc_info=True)
             self.file_streamer.drain_live_submissions()
             raise
 
@@ -1844,6 +1864,7 @@ class _distributedStreamer:
             source = EmptyDistributionSource()
         elif self.sends_directly:
             source = DirectDistributionSource(self.file_streamer, self.rank_dicts_map)
+            self.reading_ahead = source
         else:
             # Opened HERE, not above: the direct source pulls whole slots through get_slots instead,
             # and starting this generator as well would leave two of them live on one streamer.
@@ -1909,7 +1930,7 @@ class _distributedStreamer:
                                  f"group, {len(early) - len(outstanding)} of them copied out of "
                                  f"the ring")
                 try:
-                    self.join_group(params)
+                    self.join_group(params, getattr(source, "settle", None))
                 except Exception as error:
                     # Closed, not released: a release resumes the ring, which reads another slot.
                     outstanding.clear()
@@ -2010,6 +2031,8 @@ class _distributedStreamer:
                         f"[RunAI Streamer][Distributed] rank {self.original_group_rank}: the read "
                         f"of the next slot failed while the stream was ending"
                     )
+            if self.reading_ahead is source:
+                self.reading_ahead = None
             # A FINALLY, because an exception from the broadcast leaves the slot held with no
             # other path back. A source the library refills is resumed BY the release, and the
             # event goes with it, so the pool can wait on that event instead of the whole stream.
