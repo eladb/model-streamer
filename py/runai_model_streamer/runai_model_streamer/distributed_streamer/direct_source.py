@@ -95,6 +95,13 @@ class DirectDistributionSource:
         self._out = None
         self._ready = self._resume(done)
 
+    def close(self) -> None:
+        """End the stream without resuming the ring: the generator's own cleanup drains it."""
+        self._out = None
+        self._ready = None
+        self._ended = True
+        self._slots.close()
+
     def _resume(self, event: Any) -> Optional[Filled]:
         """Give the generator the event and take whatever it offers next."""
         try:

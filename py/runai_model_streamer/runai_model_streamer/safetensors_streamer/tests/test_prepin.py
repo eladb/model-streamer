@@ -25,6 +25,7 @@ class TestSafetensorsPrepin(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         os.environ.pop(PREPIN, None)
+        os.environ.pop("RUNAI_STREAMER_PREPIN_ORDER", None)
 
         self.paths = []
         for i in range(3):
@@ -76,12 +77,14 @@ class TestSafetensorsPrepin(unittest.TestCase):
 
     def test_off_unless_set_to_one(self):
         for value in (None, "0", "true"):
-            with self.subTest(value=value):
-                if value is None:
-                    os.environ.pop(PREPIN, None)
-                else:
-                    os.environ[PREPIN] = value
-                self.assertSameTensors(self.stream(self.paths), self.expected())
+            for is_distributed in (False, True):
+                with self.subTest(value=value, is_distributed=is_distributed):
+                    if value is None:
+                        os.environ.pop(PREPIN, None)
+                    else:
+                        os.environ[PREPIN] = value
+                    self.assertSameTensors(self.stream(self.paths, is_distributed=is_distributed),
+                                           self.expected())
         self.prepin.assert_not_called()
 
     def test_asks_after_the_headers_and_before_the_data_for_the_size_of_the_files(self):
@@ -97,13 +100,25 @@ class TestSafetensorsPrepin(unittest.TestCase):
         self.assertEqual((device, is_distributed), ("cpu", False))
         self.assertEqual(self.prepin.call_args.kwargs, {"discover_ranks": False})
 
-    def test_a_distributed_load_discovers_in_the_prepin(self):
+    def test_a_distributed_load_pins_before_the_headers(self):
         os.environ[PREPIN] = "1"
-        self.stream(self.paths, is_distributed=True)
-        _, paths, _, _, is_distributed = self.prepin.call_args.args
+        self.assertSameTensors(self.stream(self.paths, is_distributed=True), self.expected())
+        self.assertEqual(self.order[:2], ["prepin", "headers"])
+        self.assertEqual(self.order.count("prepin"), 1)
+        _, paths, bytesize, _, is_distributed = self.prepin.call_args.args
         self.assertEqual(paths, sorted(self.paths))
+        self.assertEqual(bytesize, sum(os.path.getsize(path) for path in self.paths))
         self.assertTrue(is_distributed)
-        self.assertEqual(self.prepin.call_args.kwargs, {"discover_ranks": True})
+
+    def test_the_other_orders_pin_within_the_model_stream(self):
+        os.environ[PREPIN] = "1"
+        for order in ("with", "after"):
+            with self.subTest(order=order), patch.dict(os.environ, {"RUNAI_STREAMER_PREPIN_ORDER": order}):
+                self.order.clear()
+                self.assertSameTensors(self.stream(self.paths, is_distributed=True), self.expected())
+                self.assertEqual(self.order[0], "headers")
+                self.assertEqual(self.order[-2:], ["stream", "prepin"])
+                self.assertEqual(self.order.count("prepin"), 1)
 
     def test_a_filtered_load_pins_on_demand(self):
         os.environ[PREPIN] = "1"
@@ -113,14 +128,10 @@ class TestSafetensorsPrepin(unittest.TestCase):
 
     def test_object_storage_is_left_out(self):
         os.environ[PREPIN] = "1"
-        streamer = SafetensorsStreamer()
-        streamer._prepin(["s3://bucket/a.safetensors", self.paths[0]], "cuda", False, None)
-        _, paths, bytesize, _, _ = self.prepin.call_args.args
-        self.assertEqual((paths, bytesize), ([self.paths[0]], os.path.getsize(self.paths[0])))
-
-        self.prepin.reset_mock()
-        streamer._prepin(["s3://bucket/a.safetensors"], "cuda", False, None)
-        self.prepin.assert_not_called()
+        self.assertEqual(
+            SafetensorsStreamer._prepin_request(["s3://bucket/a.safetensors", self.paths[0]], None),
+            ([self.paths[0]], os.path.getsize(self.paths[0])))
+        self.assertIsNone(SafetensorsStreamer._prepin_request(["s3://bucket/a.safetensors"], None))
 
     def test_a_missing_file_raises_what_it_raises_without_the_prepin(self):
         paths = self.paths + [os.path.join(self.temp_dir, "missing.safetensors")]

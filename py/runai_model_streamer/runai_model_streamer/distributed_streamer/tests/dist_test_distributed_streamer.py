@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import collections
 import contextlib
 import logging
+import threading
 import unittest
 from datetime import timedelta
 import hashlib
@@ -1233,8 +1235,9 @@ class TestDistributedStreamer(unittest.TestCase):
                    "RUNAI_STREAMER_OVERLAP_GROUP": "1"}
 
     @contextlib.contextmanager
-    def recorded_order(self):
-        """The order in which this rank dispatches reads and asks for the distribution group."""
+    def recorded_order(self, hold_group_until=None):
+        """What this rank does, in order: "read" for a dispatch, and the group's creation with the
+        thread it ran on. hold_group_until holds the creation until it answers True, at most 30 s."""
         order = []
         read = FileStreamer.stream_files
         create = distributed_streamer_module._distributedStreamer.create_distribution_group
@@ -1244,7 +1247,12 @@ class TestDistributedStreamer(unittest.TestCase):
             return read(streamer, *args, **kwargs)
 
         def recorded_create(streamer):
-            order.append("create_group")
+            if hold_group_until is not None:
+                deadline = time.monotonic() + 30
+                while not hold_group_until() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            on_main = threading.current_thread() is threading.main_thread()
+            order.append("create_group" if on_main else "create_group:builder")
             return create(streamer)
 
         with patch.object(FileStreamer, "stream_files", recorded_read), \
@@ -1252,7 +1260,18 @@ class TestDistributedStreamer(unittest.TestCase):
                              "create_distribution_group", recorded_create):
             yield order
 
-    def test_2_overlap_reads_start_before_the_group_and_every_byte_arrives(self):
+    class HandedOver:
+        """Whether this rank has handed a tensor over, or dispatched nothing it could hand over."""
+
+        def __init__(self):
+            self.counts = collections.Counter()
+            self.inner = None
+            self.dispatched = False
+
+        def __call__(self):
+            return bool(self.counts) or (self.dispatched and not self.inner.reading_from_storage)
+
+    def test_2_overlap_hands_over_its_own_tensors_before_the_group_and_every_byte_once(self):
         file_specs = [{"size": 4000, "chunks": [1000] * 4},
                       {"size": 3000, "chunks": [500] * 6},
                       {"size": 2600, "chunks": [1300, 1300]}]
@@ -1265,20 +1284,29 @@ class TestDistributedStreamer(unittest.TestCase):
         for owned in (True, False):
             with self.subTest(owned=owned):
                 received = {req.id: [None] * len(req.sizes) for req in requests}
-                with patch.dict(os.environ, self.OVERLAP_ENV), self.recorded_order() as order:
+                handed_over = self.HandedOver()
+                with patch.dict(os.environ, self.OVERLAP_ENV), \
+                        self.recorded_order(hold_group_until=handed_over) as order:
                     with DistributedStreamer() as streamer:
+                        handed_over.inner = streamer.distributed_streamer
                         streamer.stream_files(requests, None, "cpu", True, owned=owned)
+                        handed_over.dispatched = True
                         self.assertTrue(streamer.is_distributed)
                         reads = streamer.distributed_streamer.reading_from_storage
                         for req_id, chunk_idx, tensor in streamer.get_chunks():
+                            if not handed_over.counts:
+                                order.append("tensor")
+                            handed_over.counts[(req_id, chunk_idx)] += 1
                             received[req_id][chunk_idx] = tensor.cpu().numpy().tobytes()
                 if self.world_size == 2:
                     self.assertTrue(reads, "the fixture gives both ranks a share")
-                self.assertEqual(order, ["read", "create_group"] if reads else ["create_group"])
+                self.assertEqual(order, ["read", "tensor", "create_group:builder"] if reads
+                                 else ["create_group:builder", "tensor"])
+                self.assertEqual(set(handed_over.counts.values()), {1}, "a tensor came out twice")
                 for req_id, chunks in received.items():
                     self.assertEqual(original[req_id], b"".join(chunks))
         if self.rank == 0:
-            print(f"\n✅ Overlapped group creation verified on all {self.world_size} ranks.")
+            print(f"\n✅ Own tensors before the group verified on all {self.world_size} ranks.")
 
     def test_2_overlap_a_rank_with_nothing_to_read_still_joins_the_group(self):
         if self.world_size < 2:
@@ -1298,7 +1326,8 @@ class TestDistributedStreamer(unittest.TestCase):
                 readers = torch.tensor([1 if reads else 0], dtype=torch.long)
                 dist.all_reduce(readers, group=streamer.distributed_streamer.distribution_group)
 
-        self.assertEqual(order, ["read", "create_group"] if reads else ["create_group"])
+        self.assertEqual(sorted(order), ["create_group:builder", "read"] if reads
+                         else ["create_group:builder"])
         self.assertEqual(received, [(0, 0, original)])
         self.assertEqual(readers.item(), 1, "one rank of the group read the chunk")
 
@@ -1322,14 +1351,20 @@ class TestDistributedStreamer(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 streamer.agree_free_memory_before_the_group("cpu")
 
-    def test_2_overlap_falls_back_when_the_group_is_lost_after_the_reads_started(self):
+    def test_2_overlap_falls_back_when_the_group_is_lost_after_tensors_were_handed_over(self):
         requests = self._prepare_file_requests([{"size": 1000, "chunks": [500, 500]}])
         with open(requests[0].path, "rb") as f:
             original = f.read()
         module = distributed_streamer_module
+        handed_over = self.HandedOver()
+        recorded = {}
 
         # Symmetric, so no rank waits in a collective for a peer that skipped it.
         def lost_creation(streamer):
+            deadline = time.monotonic() + 30
+            while not handed_over() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            recorded["order"].append("lost")
             module._lose_distribution()
             raise RuntimeError("staged: the distribution group could not be created")
 
@@ -1339,13 +1374,21 @@ class TestDistributedStreamer(unittest.TestCase):
                     patch.object(module._distributedStreamer, "create_distribution_group",
                                  lost_creation), \
                     self.recorded_order() as order:
+                recorded["order"] = order
                 with DistributedStreamer() as streamer:
+                    handed_over.inner = streamer.distributed_streamer
                     streamer.stream_files(requests, None, "cpu", True)
-                    self.assertFalse(streamer.is_distributed)
+                    handed_over.dispatched = True
+                    reads = streamer.distributed_streamer.reading_from_storage
                     for _, chunk_idx, tensor in streamer.get_chunks():
+                        handed_over.counts[chunk_idx] += 1
                         chunks[chunk_idx] = tensor.cpu().numpy().tobytes()
+                    self.assertFalse(streamer.is_distributed)
             self.assertEqual(b"".join(chunks), original)
-            self.assertEqual(order[-2:], ["create_group", "read"],
+            self.assertEqual(set(handed_over.counts.values()), {1}, "a tensor came out twice")
+            self.assertLess(order.index("create_group:builder"), order.index("lost"))
+            self.assertEqual([step for step in order if step != "create_group:builder"],
+                             ["read", "lost", "read"] if reads else ["lost", "read"],
                              "the plain stream starts after the failed creation")
         finally:
             # Hand the suite back a distributing job: the staged loss was this test's own.

@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
-from typing import Collection, Iterator, Optional
+from typing import Collection, Iterator, Optional, Tuple
 from collections import Counter
 import torch
 import glob
@@ -248,20 +248,22 @@ class SafetensorsStreamer:
                 f"could not use"
             )
 
-    def _prepin(self, paths: List[str], device: Optional[str], is_distributed: bool,
-                tensor_names: Optional[Collection[str]]) -> None:
+    @staticmethod
+    def _prepin_request(paths: List[str],
+                        tensor_names: Optional[Collection[str]]) -> Optional[Tuple[List[str], int]]:
+        """(local paths, their total size) for the prefill, or None where the load makes none."""
         # Bounded by the file sizes. A filtered load can read far less than its files hold, so it is
         # left to pin on demand.
         if not prepin_enabled() or tensor_names is not None:
-            return
+            return None
         local = [path for path in paths if not reads_object_storage(path)]
         if not local:
-            return
+            return None
         try:
             bytesize = sum(os.path.getsize(path) for path in local)
         except OSError:
-            return
-        self.file_streamer.prepin(local, bytesize, device, is_distributed, discover_ranks=is_distributed)
+            return None
+        return local, bytesize
 
     def stream_file(
             self,
@@ -341,6 +343,11 @@ class SafetensorsStreamer:
         # response.
         self.start_time = timer()
 
+        prepin = self._prepin_request(paths, tensor_names)
+        if is_distributed:
+            # Before the headers, so the group build and the prefill run beside the header reads.
+            self.file_streamer.prepare(device, prepin)
+
         # metadata is created on cpu and each process reads it individually
         safetensors_metadatas = safetensors_pytorch.prepare_request(
             self.file_streamer, paths, s3_credentials, discover_ranks=is_distributed
@@ -392,8 +399,8 @@ class SafetensorsStreamer:
                 )
         logger.debug(f"[RunAI Streamer] built the read requests in {(timer() - step) * 1000:.1f} ms")
 
-        # After the headers, so the pinning overlaps the group set-up below rather than the header reads.
-        self._prepin(paths, device, is_distributed, tensor_names)
+        if prepin is not None and not is_distributed:
+            self.file_streamer.prepin(prepin[0], prepin[1], device, False, discover_ranks=False)
 
         self.file_streamer.stream_files(
             file_stream_requests,
