@@ -81,6 +81,9 @@ def s3_credentials_module():
 class RunaiStreamerInvalidInputException(Exception):
     pass
 
+# Sent into get_slots in place of an event: the slot stays out until release_held gives it back.
+HOLD = object()
+
 # Enough for every dtype a safetensors file can carry - the widest element is 8 bytes. Torch's
 # caching allocator is expected to hand back 512-byte blocks already, but slicing to an aligned start
 # does not rely on that.
@@ -181,6 +184,8 @@ class FileStreamer:
         # so responses are demuxed by id rather than assumed to belong to a single current submission.
         self.live_requests: Dict[int, FilesRequest] = {}
         self.outstanding = 0          # responses still owed across ALL live submissions
+        # Full slots get_slots was told to HOLD: no longer live, and not back in the ring either.
+        self.held_requests: Dict[int, FilesRequest] = {}
         # Here as well as in stream_files, so get_chunks on a streamer that never streamed can report
         # nothing rather than raise on its way out.
         #
@@ -227,6 +232,7 @@ class FileStreamer:
         # than kept because a device ring holds up to its whole budget in device memory, and would
         # hold it for the life of this object, competing with the model it has just loaded.
         self.requests_iterator = None
+        self.held_requests = {}
         # And whatever is parked, which points INTO those slots and would keep them alive after the
         # ring is dropped. The drain does this too, but it runs when the generator is resumed - a
         # generator still held and still paused here has not reached it.
@@ -241,9 +247,10 @@ class FileStreamer:
 
         ON THE EVENT where there is one, because a stream carries the caller's own work too and
         waiting for that would hold this up for whatever they queued after the last tensor. A slot
-        that is still TAKEN has no event, so a stream that stopped part way through falls back to
-        the stream - it waits for more than it has to, on a load that is being abandoned anyway."""
-        if self._clone_event is not None and not self.live_requests:
+        that is still TAKEN or held has no event, so a stream that stopped part way through falls
+        back to the stream - it waits for more than it has to, on a load that is being abandoned
+        anyway."""
+        if self._clone_event is not None and not self.live_requests and not self.held_requests:
             self._clone_event.synchronize()
         elif self._clone_stream is not None:
             self._clone_stream.synchronize()
@@ -451,11 +458,12 @@ class FileStreamer:
         # range - nothing outstanding, a whole stream still to hand over. live_requests is what is
         # still owed to the caller: it empties on a clean end, and the drain clears it on every other
         # one.
-        if self.live_requests or self.outstanding > 0:
+        if self.live_requests or self.outstanding > 0 or self.held_requests:
+            held = f" and {len(self.held_requests)} slot(s) held" if self.held_requests else ""
             raise ValueError(
                 f"cannot start a new stream while {len(self.live_requests)} submission(s) and "
-                f"{self.outstanding} response(s) are still live from the previous one - consume or "
-                f"close get_chunks() before calling stream_files again"
+                f"{self.outstanding} response(s) are still live from the previous one{held} - "
+                f"consume or close get_chunks() before calling stream_files again"
             )
 
         if not homogeneous_paths([file_stream_request.path for file_stream_request in file_stream_requests]):
@@ -912,12 +920,18 @@ class FileStreamer:
 
         It yields the REQUEST, not a description of what is in the slot. Which ids those ranges
         carry for the consumer is the caller's business - this layer never saw a partition.
+
+        Send HOLD instead of an event to keep the slot and take the next one; release_held gives it
+        back. Only before any slot of this stream has been given back: a slot given back may still
+        be waiting on its event to be refilled, and holding the rest could then leave nothing live
+        with data still unread, which reads as the end of the stream.
         """
         if not self.streamer:
             raise ValueError("Streamer not initialized")
 
         received: Dict[int, int] = {}
         finished: Dict[int, Any] = {}
+        given_back = False
 
         try:
             # INSIDE the try and behind the live_requests check, as in get_chunks. A raise out here
@@ -980,6 +994,15 @@ class FileStreamer:
                     slot = self.requests_iterator.slot_memory_of(ready_request)
                     ready_event = yield ready_request, slot
 
+                    held = ready_event is HOLD
+                    if held:
+                        if given_back:
+                            raise RuntimeError(
+                                "HOLD after a slot of this stream was given back: the stream "
+                                "could end with data still unread"
+                            )
+                        ready_event = None
+
                     # Serves the teardown as well as the pool: the newest one is after every read of
                     # every slot handed over so far.
                     if ready_event is not None:
@@ -990,13 +1013,46 @@ class FileStreamer:
                     self.ranges_not_yielded.pop(ready_id, None)
                     del self.live_requests[ready_id]
 
+                    if held:
+                        self.held_requests[ready_id] = ready_request
+                        continue
+
                     # Checked again: the resume above is where the context can have exited, and it
                     # is this yield that resumes.
                     if self.requests_iterator is not None:
                         self.requests_iterator.release(ready_request, ready_event)
                         self._submit_while_buffers_free()
+                    given_back = True
+        except BaseException:
+            # Nobody can give the held slots back once this stream has failed or been closed.
+            self.drop_held()
+            raise
         finally:
             self.drain_live_submissions()
+
+    def release_held(self, request: FilesRequest, ready_event: Any = None) -> None:
+        """Give back a slot get_slots was told to HOLD, as sending it `ready_event` would have."""
+        held_id = next((sid for sid, kept in self.held_requests.items() if kept is request), None)
+        if held_id is None:
+            raise ValueError("release_held() of a slot that is not held")
+
+        # The ring is gone once the context has exited, and nothing will write into it again.
+        ring_alive = self.requests_iterator is not None and bool(self.streamer)
+        if ring_alive:
+            self.requests_iterator.release(request, ready_event)
+        del self.held_requests[held_id]
+        if ready_event is not None:
+            self._clone_event = ready_event
+        if ring_alive:
+            self._submit_while_buffers_free()
+
+    def drop_held(self) -> None:
+        """Forget the held slots without giving them back, for a stream that is being abandoned.
+
+        Their readers have no event, so the teardown waits for the whole stream instead."""
+        if self.held_requests:
+            self.held_requests = {}
+            self._clone_event = None
 
     def drain_live_submissions(self) -> None:
         """Consume the responses still owed by every live submission, however this generator ended.
@@ -1022,8 +1078,9 @@ class FileStreamer:
         self.outstanding = 0
         # BEFORE live_requests is cleared, which is the only record that a slot was still taken -
         # and a taken slot's copies have no event of their own. Without this the teardown would wait
-        # on the event of some earlier slot, which completes before those copies.
-        if self.live_requests:
+        # on the event of some earlier slot, which completes before those copies. A held slot is
+        # in the same position until release_held hands its event over.
+        if self.live_requests or self.held_requests:
             self._clone_event = None
         self.live_requests = {}
         self.ranges_not_yielded = {}
