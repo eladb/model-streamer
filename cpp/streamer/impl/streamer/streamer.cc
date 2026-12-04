@@ -617,7 +617,6 @@ common::ResponseCode Streamer::prepin(const std::vector<std::string> & paths, si
         for (unsigned reader = 0; reader < readers; ++reader)
         {
             Workload workload;
-            workload.direct_block = groups.blocks[group];
             workload.prefill = Workload::Prefill{ device, share, _config, until_pinned };
 
             _pools.push_async(groups.devices[group], groups.blocks[group], groups.depths[group],

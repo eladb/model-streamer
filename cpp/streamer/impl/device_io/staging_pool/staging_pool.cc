@@ -233,7 +233,7 @@ void StagingPool::start_prefill(unsigned buffers)
     }
     _prefill_left = target - static_cast<unsigned>(_buffers.size()) - _reserved;
 
-    _prefill_started = std::chrono::steady_clock::now();
+    _prefill_start_time = std::chrono::steady_clock::now();
     LOG(DEBUG) << "[RunAI Streamer] prepin start: pinning " << _prefill_left << " staging buffers of "
                << utils::logging::human_readable_size(_params.buffer_bytesize) << " ("
                << utils::logging::human_readable_size(static_cast<size_t>(_prefill_left) * _params.buffer_bytesize)
@@ -255,7 +255,7 @@ void StagingPool::prefill_slabs()
     auto code = common::ResponseCode::Success;
     unsigned held = 0;   // reserved and not yet given back
 
-    // Nothing may escape a thread's body, and a throwing driver call is what the mock models.
+    // An exception escaping a thread's body terminates the process, and the mock's driver calls throw.
     try
     {
         // A thread does not inherit a context, and pinning runs in one.
@@ -327,7 +327,7 @@ void StagingPool::prefill_slabs()
         }
 
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - _prefill_started);
+            std::chrono::steady_clock::now() - _prefill_start_time);
         LOG(DEBUG) << "[RunAI Streamer] prepin end: staging pool at " << _buffers.size() << " of "
                    << _params.max_buffers << " buffers ("
                    << utils::logging::human_readable_size(_buffers.size() * _params.buffer_bytesize)

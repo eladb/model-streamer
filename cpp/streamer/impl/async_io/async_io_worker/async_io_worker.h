@@ -64,9 +64,9 @@ size_t staging_bytesize(size_t chunk_bytesize, size_t block, bool direct);
 
 // Whether this destination's bytes land in a staging buffer of ours instead of the caller's memory.
 //
-// Two places need the same answer: stage_pending takes a buffer when it is true, and the router asks
-// congruence of the caller's pointer when it is false. They are opposite uses of one fact, so they
-// share one predicate rather than each testing the device themselves.
+// Several places need the same answer: stage_pending takes a buffer when it is true, the router asks
+// congruence of the caller's pointer when it is false, and a prefill pins only when it is true. They
+// are uses of one fact, so they share one predicate rather than each testing the device themselves.
 //
 // The answer is the device type only while every non-host read is staged. A backend that reads
 // straight into device memory makes it a property of the read path, and then this takes that path
@@ -246,8 +246,8 @@ class AsyncIoWorker : public utils::CapacityWorker<Workload, QueuedChunk>
     };
 
     // What staging a device chunk did. NoBuffer is not a failure: the pool holds the window plus a
-    // little, so it runs dry exactly when the link has fallen behind storage. The read then waits
-    // rather than failing.
+    // little, so it runs dry when the link has fallen behind storage, or while a prefill has yet to
+    // pin the next buffer. The read then waits rather than failing.
     enum class Staged
     {
         Yes,

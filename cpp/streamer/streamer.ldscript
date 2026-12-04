@@ -5,7 +5,7 @@
 
 # The symbols this library exports. Used by libstreamer.so and by libstreamer-mock.so.
 #
-# The two names below are ELF version nodes, not product versions. A version node is a label on an
+# The names below are ELF version nodes, not product versions. A version node is a label on an
 # exported symbol. The dynamic linker uses it to tell apart two incompatible versions of one symbol.
 #
 # LIBAIO_0.4

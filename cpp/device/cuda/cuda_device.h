@@ -79,9 +79,10 @@ class CudaDevice : public Device
     const PinnedMode _pinned_mode;
 
     // Each registered mapping and its length, which unmapping it needs. A pointer not in here came
-    // from cuMemHostAlloc. Set once a registration fails, after which every allocation is one.
+    // from cuMemHostAlloc.
     std::mutex _mapped_mutex;
     std::unordered_map<void *, size_t> _mapped;
+    // Set once a registration fails; every allocation after it is a cuMemHostAlloc.
     std::atomic<bool> _register_failed{false};
 };
 

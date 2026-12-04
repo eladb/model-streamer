@@ -121,8 +121,8 @@ class StagingPool
     // holds, and a thread that takes it again at once can keep them waiting until the prefill ends.
     //
     // The slab being pinned counts against the ceiling from the moment it is planned, and no consumer
-    // pins a slab while a prefill is pending: it takes a free buffer or reports none. So the pool
-    // never holds more pinned memory, even for a moment, than it would without this.
+    // pins a slab while a prefill is pending: it takes a free buffer or reports none. So the pinned
+    // memory stays within the ceiling at every moment, as it does without a prefill.
     //
     // Called by the consumer, and once: a later call pins nothing more. The thread stops at stop(), at
     // the first failed pin, or once the target is met; the destructor joins it.
@@ -253,7 +253,7 @@ class StagingPool
     unsigned _reserved = 0;
     unsigned _prefill_left = 0;
     bool _prefill_requested = false;
-    std::chrono::steady_clock::time_point _prefill_started;
+    std::chrono::steady_clock::time_point _prefill_start_time;
 
     // Dropped OUTSIDE the lock: a token's destructor runs its owner's code.
     std::vector<std::shared_ptr<void>> _until_pinned;

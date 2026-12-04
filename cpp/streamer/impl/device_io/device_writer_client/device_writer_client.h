@@ -83,12 +83,13 @@ class DeviceWriterClient
     // A buffer to read into, for bytes bound for `device`. Opens it on first use,
     // which also builds the pool - pinned memory needs a context, and this is the first call with one.
     //
-    // An INVALID buffer means every one is in flight. Not an error: an async engine treats it as one
-    // more reason to wait for completions instead of submitting.
+    // An INVALID buffer means every one is in flight, or a prefill has yet to pin the next. Not an
+    // error: an async engine treats it as one more reason to wait for completions instead of
+    // submitting.
     common::ResponseCode take(common::Device device, StagingBuffer & out);
 
     // Opens `device` and builds the pool as take() would, then has the pool pin up to `buffers`
-    // buffers on a thread of its own (StagingPool::prefill). Returns once that thread is started.
+    // buffers on a thread of its own (StagingPool::prefill). Returns without waiting for the pins.
     // `until_pinned` is dropped once those pins are done, or at once when the device cannot open.
     common::ResponseCode prefill(common::Device device, unsigned buffers,
                                  std::shared_ptr<void> until_pinned = nullptr);
@@ -150,9 +151,9 @@ class DeviceWriterClient
     // Only on a change, which is almost never: a submission names one device.
     common::ResponseCode bind(common::Device device, const DeviceWriter::Channel & channel);
 
-    // The channel for `device`, bound on this thread, with the pool built. What take() and prefill()
-    // both need before touching the pool.
-    common::ResponseCode ready(common::Device device);
+    // Binds `device`'s channel to this thread and builds the pool: what take() and prefill() both
+    // need before touching it.
+    common::ResponseCode prepare(common::Device device);
 
     const std::shared_ptr<DeviceWriter> _writer;
     const Buffers _buffers;

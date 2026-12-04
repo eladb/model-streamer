@@ -80,7 +80,7 @@ common::ResponseCode DeviceWriterClient::open(common::Device device)
     return channel_for(device, channel);
 }
 
-common::ResponseCode DeviceWriterClient::ready(common::Device device)
+common::ResponseCode DeviceWriterClient::prepare(common::Device device)
 {
     DeviceWriter::Channel channel = nullptr;
     auto code = channel_for(device, channel);
@@ -120,7 +120,7 @@ common::ResponseCode DeviceWriterClient::take(common::Device device, StagingBuff
 {
     out = StagingBuffer{};
 
-    const auto code = ready(device);
+    const auto code = prepare(device);
     if (code != common::ResponseCode::Success)
     {
         return code;
@@ -132,7 +132,7 @@ common::ResponseCode DeviceWriterClient::take(common::Device device, StagingBuff
 common::ResponseCode DeviceWriterClient::prefill(common::Device device, unsigned buffers,
                                                  std::shared_ptr<void> until_pinned)
 {
-    const auto code = ready(device);
+    const auto code = prepare(device);
     if (code != common::ResponseCode::Success)
     {
         return code;

@@ -1278,8 +1278,8 @@ AsyncIoWorker::Staged AsyncIoWorker::stage_into_device_buffer(posix_io::RequestI
         return Staged::Failed;
     }
 
-    // Every buffer is out: the window's reads hold theirs, and the copy headroom is spent on chunks
-    // waiting for the link. Not an error - the read waits for a copy to retire.
+    // Every buffer is out - the window's reads hold theirs, and the copy headroom is spent on chunks
+    // waiting for the link - or a prefill has yet to pin the next. Not an error - the read waits.
     if (!buffer.valid())
     {
         return Staged::NoBuffer;
