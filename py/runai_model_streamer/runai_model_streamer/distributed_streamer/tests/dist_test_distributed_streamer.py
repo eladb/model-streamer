@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import collections
 import contextlib
 import logging
+import threading
 import unittest
 from datetime import timedelta
 import hashlib
@@ -23,7 +25,7 @@ from runai_model_streamer.distributed_streamer.distributed_streamer import (
     AgreedRing,
     DistributedStreamer,
 )
-from runai_model_streamer.file_streamer import FileChunks
+from runai_model_streamer.file_streamer import FileChunks, FileStreamer
 from runai_model_streamer.file_streamer.requests_iterator import (
     RUNAI_STREAMER_MEMORY_LIMIT_ENV_VAR_NAME,
     RUNAI_STREAMER_RING_BUFFERS_ENV_VAR_NAME,
@@ -44,6 +46,20 @@ class FakeStream:
 
     def __hash__(self):
         return hash(self.ident)
+
+    def synchronize(self):
+        pass
+
+    def wait_event(self, event):
+        pass
+
+
+class FakeEvent:
+    def record(self, stream=None):
+        pass
+
+    def query(self):
+        return True
 
     def synchronize(self):
         pass
@@ -1227,6 +1243,293 @@ class TestDistributedStreamer(unittest.TestCase):
                 self.assertEqual(expected, b"".join(chunks))
         finally:
             # the idle ranks wait here, outside the streamer
+            dist.barrier()
+
+    OVERLAP_ENV = {"RUNAI_STREAMER_DIST": "1", "RUNAI_STREAMER_DIST_BUFFER_MIN_BYTESIZE": "0",
+                   "RUNAI_STREAMER_OVERLAP_GROUP": "1"}
+
+    @contextlib.contextmanager
+    def recorded_order(self, hold_group_until=None):
+        """What this rank does, in order: "read" for a dispatch, and the group's creation with the
+        thread it ran on. hold_group_until holds the creation until it answers True, at most 30 s."""
+        order = []
+        read = FileStreamer.stream_files
+        create = distributed_streamer_module._distributedStreamer.create_distribution_group
+
+        def recorded_read(streamer, *args, **kwargs):
+            order.append("read")
+            return read(streamer, *args, **kwargs)
+
+        def recorded_create(streamer):
+            if hold_group_until is not None:
+                deadline = time.monotonic() + 30
+                while not hold_group_until() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            on_main = threading.current_thread() is threading.main_thread()
+            order.append("create_group" if on_main else "create_group:builder")
+            return create(streamer)
+
+        with patch.object(FileStreamer, "stream_files", recorded_read), \
+                patch.object(distributed_streamer_module._distributedStreamer,
+                             "create_distribution_group", recorded_create):
+            yield order
+
+    class HandedOver:
+        """Whether this rank has handed a tensor over, or dispatched nothing it could hand over."""
+
+        def __init__(self):
+            self.counts = collections.Counter()
+            self.inner = None
+            self.dispatched = False
+
+        def __call__(self):
+            return bool(self.counts) or (self.dispatched and not self.inner.reading_from_storage)
+
+    def test_2_overlap_hands_over_its_own_tensors_before_the_group_and_every_byte_once(self):
+        file_specs = [{"size": 4000, "chunks": [1000] * 4},
+                      {"size": 3000, "chunks": [500] * 6},
+                      {"size": 2600, "chunks": [1300, 1300]}]
+        requests = self._prepare_file_requests(file_specs)
+        original = {}
+        for req in requests:
+            with open(req.path, "rb") as f:
+                original[req.id] = f.read()
+
+        for owned in (True, False):
+            with self.subTest(owned=owned):
+                received = {req.id: [None] * len(req.sizes) for req in requests}
+                handed_over = self.HandedOver()
+                with patch.dict(os.environ, self.OVERLAP_ENV), \
+                        self.recorded_order(hold_group_until=handed_over) as order:
+                    with DistributedStreamer() as streamer:
+                        handed_over.inner = streamer.distributed_streamer
+                        streamer.stream_files(requests, None, "cpu", True, owned=owned)
+                        handed_over.dispatched = True
+                        self.assertTrue(streamer.is_distributed)
+                        reads = streamer.distributed_streamer.reading_from_storage
+                        for req_id, chunk_idx, tensor in streamer.get_chunks():
+                            if not handed_over.counts:
+                                order.append("tensor")
+                            handed_over.counts[(req_id, chunk_idx)] += 1
+                            received[req_id][chunk_idx] = tensor.cpu().numpy().tobytes()
+                if self.world_size == 2:
+                    self.assertTrue(reads, "the fixture gives both ranks a share")
+                self.assertEqual(order, ["read", "tensor", "create_group:builder"] if reads
+                                 else ["create_group:builder", "tensor"])
+                self.assertEqual(set(handed_over.counts.values()), {1}, "a tensor came out twice")
+                for req_id, chunks in received.items():
+                    self.assertEqual(original[req_id], b"".join(chunks))
+        if self.rank == 0:
+            print(f"\n✅ Own tensors before the group verified on all {self.world_size} ranks.")
+
+    def test_2_overlap_a_rank_with_nothing_to_read_still_joins_the_group(self):
+        if self.world_size < 2:
+            self.skipTest("needs at least two ranks")
+
+        requests = self._prepare_file_requests([{"size": 100, "chunks": [100]}])
+        with open(requests[0].path, "rb") as f:
+            original = f.read()
+
+        received = []
+        with patch.dict(os.environ, self.OVERLAP_ENV), self.recorded_order() as order:
+            with DistributedStreamer() as streamer:
+                streamer.stream_files(requests, None, "cpu", True)
+                reads = streamer.distributed_streamer.reading_from_storage
+                for req_id, chunk_idx, tensor in streamer.get_chunks():
+                    received.append((req_id, chunk_idx, tensor.cpu().numpy().tobytes()))
+                readers = torch.tensor([1 if reads else 0], dtype=torch.long)
+                dist.all_reduce(readers, group=streamer.distributed_streamer.distribution_group)
+
+        self.assertEqual(sorted(order), ["create_group:builder", "read"] if reads
+                         else ["create_group:builder"])
+        self.assertEqual(received, [(0, 0, original)])
+        self.assertEqual(readers.item(), 1, "one rank of the group read the chunk")
+
+    def test_2_overlap_agrees_free_memory_over_the_discovery_group(self):
+        streamer = DistributedStreamer()
+        streamer.params.set_params([], True)
+        members = streamer.params.distribution_members()
+
+        with patch.object(DistributedStreamer, "get_device_free_memory",
+                          side_effect=lambda device: 1000 + 10 * self.rank):
+            self.assertEqual(streamer.agree_free_memory_before_the_group("cpu"),
+                             1000 + 10 * min(members))
+
+        def reading(device):
+            if self.rank == members[-1]:
+                raise RuntimeError("staged: torch cannot measure this device")
+            return 1000
+
+        # Every rank of the group raises together, rather than one leaving the others behind.
+        with patch.object(DistributedStreamer, "get_device_free_memory", side_effect=reading):
+            with self.assertRaises(RuntimeError):
+                streamer.agree_free_memory_before_the_group("cpu")
+
+    @contextlib.contextmanager
+    def sent_from_the_host(self, ring):
+        """The direct source without a GPU. The library is told its slots are host memory, which
+        they are, so it fills them; and the group is told it agreed `ring`, a reduction that only
+        runs under a device backend."""
+        from runai_model_streamer.file_streamer import file_streamer as fs_module
+        from runai_model_streamer.file_streamer.device_support import DeviceSupport
+        from runai_model_streamer.libstreamer import RUNAI_FILE_STREAMER_DEVICE_CPU
+
+        support = DeviceSupport(api_type=RUNAI_FILE_STREAMER_DEVICE_CPU, new_event=FakeEvent,
+                                current_stream=lambda device=None: FakeStream())
+        module = distributed_streamer_module.__name__
+        # A gloo job agrees no free memory, so the copies are budgeted from a figure with room.
+        copies = distributed_streamer_module.overlap_copies
+        with patch.object(fs_module, "device_support", return_value=support), \
+                patch.object(fs_module, "device_free_memory", return_value=1 << 30), \
+                patch(f"{module}.device_support", return_value=support), \
+                patch(f"{module}.agreed_slot_shape", return_value=ring), \
+                patch(f"{module}.overlap_copies",
+                      side_effect=lambda free, files, agreed: copies(1 << 40, files, agreed)):
+            yield
+
+    @contextlib.contextmanager
+    def counted_before_the_group(self, counts):
+        """How many tensors this rank had handed over when it went to take the group, once a
+        stream; and an Event set at that moment."""
+        before = []
+        joined = threading.Event()
+        join = distributed_streamer_module._distributedStreamer.join_group
+
+        def recorded_join(inner, params, settle=None):
+            before.append(sum(counts.values()))
+            joined.set()
+            return join(inner, params, settle)
+
+        with patch.object(distributed_streamer_module._distributedStreamer, "join_group",
+                          recorded_join):
+            yield before, joined
+
+    # One range a slot and three slots, so a hold of 4 copies out as many slots as the ring holds.
+    THREE_SLOTS = AgreedRing(2048, 3, 2)
+
+    def test_2_overlap_direct_hands_over_its_hold_before_the_group(self):
+        # Longer than the hold at every rank up to eight, so the copies and the ring slot after
+        # them are sent while the ring goes on; and shorter, so the stream ends among the copies.
+        for hold in ("1", "4"):
+            for sizes, longer in (([2048] * 24, [2048] * 16), True), (([2048] * 2, [2048]), False):
+                with self.subTest(hold=hold, ranges=sum(map(len, sizes))):
+                    self._direct_before_the_group(sizes, longer, hold)
+        if self.rank == 0:
+            print(f"\n✅ Direct own slots before the group verified on all {self.world_size} ranks.")
+
+    def _direct_before_the_group(self, sizes, longer, hold):
+        requests = self._prepare_file_requests([{"size": sum(s), "chunks": s} for s in sizes])
+        original = {}
+        for req in requests:
+            with open(req.path, "rb") as f:
+                original[req.id] = f.read()
+
+        counts = collections.Counter()
+        received = {req.id: [None] * len(req.sizes) for req in requests}
+        with patch.dict(os.environ, {**self.OVERLAP_ENV, "RUNAI_STREAMER_OVERLAP_HOLD": hold}), \
+                self.sent_from_the_host(self.THREE_SLOTS), \
+                self.counted_before_the_group(counts) as (before, joined), \
+                self.recorded_order(hold_group_until=joined.is_set) as order:
+            with DistributedStreamer() as streamer:
+                inner = streamer.distributed_streamer
+                streamer.stream_files(requests, None, "cpu", True)
+                self.assertTrue(inner.sends_directly)
+                reads = inner.reading_from_storage
+                mine = sum(len(fc.sizes) for fc in inner.rank_file_chunks_list)
+                if reads:
+                    self.assertEqual(inner.file_streamer.requests_iterator.num_buffers, 3)
+                    self.assertEqual(inner.overlap_copies, int(hold) - 1)
+                for req_id, chunk_idx, tensor in streamer.get_chunks():
+                    counts[(req_id, chunk_idx)] += 1
+                    received[req_id][chunk_idx] = tensor.cpu().numpy().tobytes()
+
+        if longer:
+            self.assertGreater(mine, 4, "this rank's share is longer than a hold of 4")
+        self.assertEqual(before, [min(mine, int(hold))], "the whole hold, or the whole share")
+        self.assertIn("create_group:builder", order)
+        self.assertEqual(set(counts.values()), {1}, "a tensor came out twice")
+        for req_id, chunks in received.items():
+            self.assertEqual(original[req_id], b"".join(chunks))
+
+    def test_2_overlap_direct_falls_back_after_its_copied_slots_were_handed_over(self):
+        requests = self._prepare_file_requests([{"size": 2048 * 24, "chunks": [2048] * 24}])
+        with open(requests[0].path, "rb") as f:
+            original = f.read()
+        module = distributed_streamer_module
+        counts = collections.Counter()
+        chunks = [None] * 24
+
+        try:
+            with patch.dict(os.environ, self.OVERLAP_ENV), \
+                    self.sent_from_the_host(self.THREE_SLOTS), \
+                    self.counted_before_the_group(counts) as (before, joined):
+
+                # Symmetric, so no rank waits in a collective for a peer that skipped it.
+                def lost_creation(streamer):
+                    joined.wait(30)
+                    module._lose_distribution()
+                    raise RuntimeError("staged: the distribution group could not be created")
+
+                with patch.object(module._distributedStreamer, "create_distribution_group",
+                                  lost_creation):
+                    with DistributedStreamer() as streamer:
+                        streamer.stream_files(requests, None, "cpu", True)
+                        mine = sum(len(fc.sizes)
+                                   for fc in streamer.distributed_streamer.rank_file_chunks_list)
+                        for _, chunk_idx, tensor in streamer.get_chunks():
+                            counts[chunk_idx] += 1
+                            chunks[chunk_idx] = tensor.cpu().numpy().tobytes()
+                        self.assertFalse(streamer.is_distributed)
+            self.assertEqual(before, [min(mine, distributed_streamer_module.overlap_hold())])
+            self.assertEqual(set(counts.values()), {1}, "a tensor came out twice")
+            self.assertEqual(b"".join(chunks), original)
+        finally:
+            # Hand the suite back a distributing job: the staged loss was this test's own.
+            module._distribution_lost_for_job = object()
+            dist.barrier()
+
+    def test_2_overlap_falls_back_when_the_group_is_lost_after_tensors_were_handed_over(self):
+        requests = self._prepare_file_requests([{"size": 1000, "chunks": [500, 500]}])
+        with open(requests[0].path, "rb") as f:
+            original = f.read()
+        module = distributed_streamer_module
+        handed_over = self.HandedOver()
+        recorded = {}
+
+        # Symmetric, so no rank waits in a collective for a peer that skipped it.
+        def lost_creation(streamer):
+            deadline = time.monotonic() + 30
+            while not handed_over() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            recorded["order"].append("lost")
+            module._lose_distribution()
+            raise RuntimeError("staged: the distribution group could not be created")
+
+        chunks = [None, None]
+        try:
+            with patch.dict(os.environ, self.OVERLAP_ENV), \
+                    patch.object(module._distributedStreamer, "create_distribution_group",
+                                 lost_creation), \
+                    self.recorded_order() as order:
+                recorded["order"] = order
+                with DistributedStreamer() as streamer:
+                    handed_over.inner = streamer.distributed_streamer
+                    streamer.stream_files(requests, None, "cpu", True)
+                    handed_over.dispatched = True
+                    reads = streamer.distributed_streamer.reading_from_storage
+                    for _, chunk_idx, tensor in streamer.get_chunks():
+                        handed_over.counts[chunk_idx] += 1
+                        chunks[chunk_idx] = tensor.cpu().numpy().tobytes()
+                    self.assertFalse(streamer.is_distributed)
+            self.assertEqual(b"".join(chunks), original)
+            self.assertEqual(set(handed_over.counts.values()), {1}, "a tensor came out twice")
+            self.assertIn("create_group:builder", order)
+            self.assertEqual([step for step in order if step != "create_group:builder"],
+                             ["read", "lost", "read"] if reads else ["lost", "read"],
+                             "the plain stream starts after the failed creation")
+        finally:
+            # Hand the suite back a distributing job: the staged loss was this test's own.
+            module._distribution_lost_for_job = object()
             dist.barrier()
 
     def test_9_failure_on_one_rank(self):

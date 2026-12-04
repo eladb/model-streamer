@@ -80,10 +80,8 @@ common::ResponseCode DeviceWriterClient::open(common::Device device)
     return channel_for(device, channel);
 }
 
-common::ResponseCode DeviceWriterClient::take(common::Device device, StagingBuffer & out)
+common::ResponseCode DeviceWriterClient::prepare(common::Device device)
 {
-    out = StagingBuffer{};
-
     DeviceWriter::Channel channel = nullptr;
     auto code = channel_for(device, channel);
     if (code != common::ResponseCode::Success)
@@ -98,8 +96,8 @@ common::ResponseCode DeviceWriterClient::take(common::Device device, StagingBuff
         return code;
     }
 
-    // Built on the FIRST TAKE, against the first device this client names, and serving every later
-    // one: pinned memory is allocated through a context and reachable from all of them.
+    // Built on the FIRST TAKE or prefill, against the first device this client names, and serving
+    // every later one: pinned memory is allocated through a context and reachable from all of them.
     //
     // Here rather than when a channel opens, so a client that never takes owns no pool at all - which
     // is what the synchronous reader's issuer is, since there the buffers belong to the reading
@@ -115,7 +113,33 @@ common::ResponseCode DeviceWriterClient::take(common::Device device, StagingBuff
         _pool = std::make_shared<StagingPool>(_writer->device(channel), params);
     }
 
+    return common::ResponseCode::Success;
+}
+
+common::ResponseCode DeviceWriterClient::take(common::Device device, StagingBuffer & out)
+{
+    out = StagingBuffer{};
+
+    const auto code = prepare(device);
+    if (code != common::ResponseCode::Success)
+    {
+        return code;
+    }
+
     return _pool->try_acquire(out);
+}
+
+common::ResponseCode DeviceWriterClient::prefill(common::Device device, unsigned buffers,
+                                                 std::shared_ptr<void> until_pinned)
+{
+    const auto code = prepare(device);
+    if (code != common::ResponseCode::Success)
+    {
+        return code;
+    }
+
+    _pool->prefill(buffers, std::move(until_pinned));
+    return common::ResponseCode::Success;
 }
 
 common::ResponseCode DeviceWriterClient::write(common::Device device,

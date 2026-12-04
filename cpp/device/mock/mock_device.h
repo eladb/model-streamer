@@ -6,12 +6,14 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <map>
 #include <set>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include "device/device.h"
@@ -74,6 +76,15 @@ class MockDevice : public Device
     std::vector<size_t> host_alloc_sizes;   // in order, so slab sizing is checkable
     std::vector<void *> live_host;          // allocated and not yet freed
 
+    // Which thread made each host_alloc, and when it got past the hold, in order. Read only once the
+    // callers are quiet.
+    std::vector<std::thread::id> host_alloc_threads;
+    std::vector<std::chrono::steady_clock::time_point> host_alloc_times;
+
+    // Bytes allocated by host_alloc and not yet freed, and the most there ever were at once.
+    std::atomic<size_t> live_host_bytes{0};
+    std::atomic<size_t> peak_host_bytes{0};
+
     // --- what a test controls ---
 
     // Fail the Nth host_alloc, counting from 1. Zero means never.
@@ -110,6 +121,12 @@ class MockDevice : public Device
     void hold_copies();
     void release_copies();
 
+    // HOLD every host_alloc until release_host_allocs(), before it counts or allocates anything, so a
+    // test can keep a pin in progress. host_allocs_held is how many callers are waiting right now.
+    void hold_host_allocs();
+    void release_host_allocs();
+    std::atomic<unsigned> host_allocs_held{0};
+
     // Fail every event_create from the Nth onwards, counting from 1. Zero means never.
     unsigned fail_event_create_from = 0;
 
@@ -130,7 +147,13 @@ class MockDevice : public Device
     std::condition_variable _hold;
     bool _copies_held = false;
 
+    // The same for host_alloc, which must not hold the state lock while it waits either.
+    std::mutex _alloc_hold_mutex;
+    std::condition_variable _alloc_hold;
+    bool _allocs_held = false;
+
     mutable std::mutex _mutex;
+    std::map<void *, size_t> _live_bytes;   // the size of each pointer in live_host
     std::map<EventHandle, bool> _ready;     // the events THIS device created
     std::set<StreamHandle> _streams;        // and the streams
 

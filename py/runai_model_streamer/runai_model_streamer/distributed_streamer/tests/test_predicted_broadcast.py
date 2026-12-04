@@ -8,6 +8,7 @@ many collectives a round costs, where the sizes come from, and that a receive bu
 into while the clones out of it are still pending."""
 
 import unittest
+from collections import deque
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -73,8 +74,9 @@ def streamer(rank, group_size, predicted, receive_buffers=2):
 
 
 class Harness(unittest.TestCase):
-    def drive(self, s, source, received=None):
-        """Run the pipelined loop and collect the posts and what came out."""
+    def drive(self, s, source, received=None, early=(), in_ring=()):
+        """Run the pipelined loop and collect the posts and what came out. `early` are slots
+        already handed over, oldest first, and `in_ring` the one of them still a ring slot."""
         posts = []
         received = torch.zeros(TOTAL + 64, dtype=torch.uint8) if received is None else received
         stream = FakeStream()
@@ -90,7 +92,8 @@ class Harness(unittest.TestCase):
         with patch.object(module.dist, "broadcast", side_effect=post), \
              patch.object(module, "device_support", return_value=support), \
              patch.object(_distributedStreamer, "slot_is_free", lambda self, st=None: "EVENT_A"):
-            out = list(s.stream_predicted(source, received, None, [None]))
+            early = early if isinstance(early, deque) else deque(early)
+            out = list(s.stream_predicted(source, received, None, list(in_ring), early))
         return posts, out, stream
 
 
@@ -161,6 +164,113 @@ class ASenderWithSeveralTurns(Harness):
         source = FakeSource(self.plan(3))
         self.drive(s, source)
         self.assertEqual(len(source.released), 3)
+
+
+class ASenderThatHandedItsFirstSlotOver(Harness):
+    """RUNAI_STREAMER_OVERLAP_GROUP=1: get_chunks handed this rank's first slot to the caller before
+    the group existed, and still holds it. It is sent in its turn and not handed over again."""
+
+    @staticmethod
+    def fill(rows=ROWS):
+        return Filled(torch.arange(TOTAL, dtype=torch.uint8), rows)
+
+    def test_it_is_sent_and_only_the_slots_after_it_come_out(self):
+        s = streamer(0, 1, [[ROWS, ROWS]])
+        early, later = self.fill(), self.fill()
+        source = FakeSource([later])
+        posts, out, _ = self.drive(s, source, early=[early], in_ring=[early])
+
+        self.assertEqual(len(posts), 2)
+        self.assertIs(posts[0][0], early.memory)
+        self.assertEqual([(f, i) for f, i, _ in out], [(7, 3), (2, 0)])
+        self.assertEqual(source.released, [(early, "EVENT_A"), (later, "EVENT_A")])
+
+    def test_the_peers_still_receive_it_in_its_turn(self):
+        s = streamer(0, 2, [[ROWS], [ROWS]])
+        early = self.fill()
+        source = FakeSource([])
+        posts, out, _ = self.drive(s, source, early=[early], in_ring=[early])
+
+        self.assertEqual([src for _, src in posts], [0, 1])
+        self.assertEqual([(f, i) for f, i, _ in out], [(7, 3), (2, 0)], "what rank 1 sent, only")
+        self.assertEqual(source.released, [(early, "EVENT_A")])
+
+    def test_one_that_is_not_what_was_predicted_raises(self):
+        s = streamer(0, 1, [[ROWS]])
+        renamed = self.fill([SlotRange(99, 1, 0, SIZE), ROWS[1]])
+        with self.assertRaisesRegex(RuntimeError, "wrong names"):
+            self.drive(s, FakeSource([]), early=[renamed], in_ring=[renamed])
+
+    def test_one_no_turn_sends_is_refused(self):
+        """Its bytes reached this rank's caller only, so the peers would load without them."""
+        s = streamer(0, 2, [[], [ROWS]])
+        first = self.fill()
+        with self.assertRaisesRegex(RuntimeError, "no rank predicted"):
+            self.drive(s, FakeSource([]), early=[first], in_ring=[first])
+
+
+class ASenderThatCopiedSlotsOutBeforeTheGroup(Harness):
+    """RUNAI_STREAMER_OVERLAP_GROUP=1 with the build still running: get_chunks handed several of this
+    rank's slots over, copying each out of the ring, or all but the last. Each is sent in its own
+    turn, oldest first, and none reaches the caller again. Only a ring slot goes back to the source."""
+
+    fill = staticmethod(ASenderThatHandedItsFirstSlotOver.fill)
+
+    def test_each_copy_is_sent_in_its_turn_and_none_goes_back_to_the_source(self):
+        s = streamer(0, 1, [[ROWS, ROWS, ROWS]])
+        first, second, later = self.fill(), self.fill(), self.fill()
+        source = FakeSource([later])
+        posts, out, _ = self.drive(s, source, early=[first, second])
+
+        self.assertEqual([tensor for tensor, _ in posts], [first.memory, second.memory, later.memory])
+        self.assertEqual([(f, i) for f, i, _ in out], [(7, 3), (2, 0)], "only the slot read after")
+        self.assertEqual(source.released, [(later, "EVENT_A")])
+
+    def test_the_ring_slot_after_the_copies_goes_back_in_its_turn(self):
+        s = streamer(0, 1, [[ROWS, ROWS, ROWS]])
+        copied, kept, later = self.fill(), self.fill(), self.fill()
+        source = FakeSource([later])
+        posts, out, _ = self.drive(s, source, early=[copied, kept], in_ring=[kept])
+
+        self.assertEqual([tensor for tensor, _ in posts], [copied.memory, kept.memory, later.memory])
+        self.assertEqual([(f, i) for f, i, _ in out], [(7, 3), (2, 0)])
+        self.assertEqual(source.released, [(kept, "EVENT_A"), (later, "EVENT_A")])
+
+    def test_the_peers_receive_each_in_its_turn(self):
+        s = streamer(0, 2, [[ROWS, ROWS], [ROWS, ROWS]])
+        first, second = self.fill(), self.fill()
+        source = FakeSource([])
+        posts, out, _ = self.drive(s, source, early=[first, second])
+
+        self.assertEqual([src for _, src in posts], [0, 1, 0, 1])
+        self.assertIs(posts[0][0], first.memory)
+        self.assertIs(posts[2][0], second.memory)
+        self.assertEqual([(f, i) for f, i, _ in out], [(7, 3), (2, 0)] * 2,
+                         "what rank 1 sent, only")
+        self.assertEqual(source.released, [])
+
+    def test_each_is_taken_off_early_as_it_is_sent(self):
+        """So a copy is freed once its send is joined, not at the end of the load."""
+        s = streamer(0, 1, [[ROWS, ROWS]])
+        early = deque([self.fill(), self.fill()])
+        left = []
+        check = _distributedStreamer.check_fill_matches_prediction
+
+        def counted(streamer, *args):
+            left.append(len(early))
+            return check(streamer, *args)
+
+        with patch.object(_distributedStreamer, "check_fill_matches_prediction", counted):
+            self.drive(s, FakeSource([]), early=early)
+        self.assertEqual(left, [1, 0], "one taken off at each of its turns")
+
+    def test_a_copy_no_turn_sends_is_refused(self):
+        """Handed to this rank's caller only: the peers would load without it."""
+        s = streamer(0, 1, [[ROWS]])
+        source = FakeSource([])
+        with self.assertRaisesRegex(RuntimeError, "no rank predicted"):
+            self.drive(s, source, early=[self.fill(), self.fill()])
+        self.assertEqual(source.released, [])
 
 
 class Receiver(Harness):

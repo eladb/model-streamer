@@ -190,7 +190,7 @@ class TestSafetensorsStreamer(unittest.TestCase):
 
             with patch.object(
                 streamer, "set_is_distributed",
-                side_effect=lambda *_a: setattr(streamer, "is_distributed", True),
+                side_effect=lambda *_a, **_k: setattr(streamer, "is_distributed", True),
             ), patch.object(
                 streamer.distributed_streamer, "create_group"
             ), patch.object(

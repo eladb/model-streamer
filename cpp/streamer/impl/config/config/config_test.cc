@@ -11,6 +11,7 @@
 
 #include "common/exception/exception.h"
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -495,6 +496,39 @@ TEST_F(Creation, An_Unknown_File_System_Registers)
 
     EXPECT_TRUE(config.registers_buffers("lustre"));
     EXPECT_TRUE(config.registers_buffers(""));
+}
+
+// Opt in, and only by its documented spelling.
+TEST_F(Creation, Prepin_Is_Off_Unless_Set_To_One)
+{
+    {
+        const utils::temp::UnsetEnv unset(std::string("RUNAI_STREAMER_PREPIN"));
+        EXPECT_FALSE(Config::prepin());
+    }
+
+    for (const char * off : { "0", "", "true", "yes", "2" })
+    {
+        const utils::temp::Env env(std::string("RUNAI_STREAMER_PREPIN"), off);
+        EXPECT_FALSE(Config::prepin()) << "RUNAI_STREAMER_PREPIN=" << off;
+    }
+
+    const utils::temp::Env env(std::string("RUNAI_STREAMER_PREPIN"), "1");
+    EXPECT_TRUE(Config::prepin());
+}
+
+TEST_F(Creation, Prepin_Buffers_Default_To_No_Limit_And_Are_At_Least_One)
+{
+    {
+        const utils::temp::UnsetEnv unset(std::string("RUNAI_STREAMER_PREPIN_BUFFERS"));
+        EXPECT_EQ(Config::prepin_buffers(), std::numeric_limits<unsigned>::max());
+    }
+    {
+        const utils::temp::Env env(std::string("RUNAI_STREAMER_PREPIN_BUFFERS"), "4");
+        EXPECT_EQ(Config::prepin_buffers(), 4u);
+    }
+
+    const utils::temp::Env env(std::string("RUNAI_STREAMER_PREPIN_BUFFERS"), "0");
+    EXPECT_EQ(Config::prepin_buffers(), 1u);
 }
 
 }; // namespace runai::llm::streamer::impl

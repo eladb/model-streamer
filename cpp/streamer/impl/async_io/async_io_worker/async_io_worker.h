@@ -64,9 +64,9 @@ size_t staging_bytesize(size_t chunk_bytesize, size_t block, bool direct);
 
 // Whether this destination's bytes land in a staging buffer of ours instead of the caller's memory.
 //
-// Two places need the same answer: stage_pending takes a buffer when it is true, and the router asks
-// congruence of the caller's pointer when it is false. They are opposite uses of one fact, so they
-// share one predicate rather than each testing the device themselves.
+// Several places need the same answer: stage_pending takes a buffer when it is true, the router asks
+// congruence of the caller's pointer when it is false, and a prefill pins only when it is true. They
+// are uses of one fact, so they share one predicate rather than each testing the device themselves.
 //
 // The answer is the device type only while every non-host read is staged. A backend that reads
 // straight into device memory makes it a property of the read path, and then this takes that path
@@ -177,6 +177,9 @@ class AsyncIoWorker : public utils::CapacityWorker<Workload, QueuedChunk>
     // Register the workload and queue its chunks. Zero-sized tasks are completed here: they appear in
     // no chunk (chunk_splitter.h), so nothing will ever complete for them, and they still owe a
     // response each.
+    //
+    // With RUNAI_STREAMER_PREPIN=1, a Workload::prefill, or else the first workload bound for a
+    // device, starts the staging pool's prefill before anything of it is staged.
     void enqueue(Workload && workload) override;
 
     // Stage one chunk. Staging is not issuing - flush() does that - so this must not block.
@@ -243,8 +246,8 @@ class AsyncIoWorker : public utils::CapacityWorker<Workload, QueuedChunk>
     };
 
     // What staging a device chunk did. NoBuffer is not a failure: the pool holds the window plus a
-    // little, so it runs dry exactly when the link has fallen behind storage. The read then waits
-    // rather than failing.
+    // little, so it runs dry when the link has fallen behind storage, or while a prefill has yet to
+    // pin the next buffer. The read then waits rather than failing.
     enum class Staged
     {
         Yes,
@@ -255,6 +258,12 @@ class AsyncIoWorker : public utils::CapacityWorker<Workload, QueuedChunk>
     // Give this chunk somewhere to land when its destination is a device. `error` is set only on
     // Failed.
     Staged stage_into_device_buffer(posix_io::RequestId id, const Batch & batch, common::ResponseCode & error);
+
+    // Has the staging pool pin, for reads bound for `device`, as many buffers as `reads` reads can use
+    // at once - never more than the pool's ceiling, which 0 also means. Once per worker, and only
+    // with RUNAI_STREAMER_PREPIN=1; a later call only hands `until_pinned` to the prefill already
+    // running. `until_pinned` is dropped once the pins are done, or at once when nothing pins.
+    void start_prefill(common::Device device, size_t reads, std::shared_ptr<void> until_pinned = nullptr);
 
     // Issue the copy for a landed chunk. Its tasks are answered from complete_copy() instead, once the
     // bytes are actually on the device. False when the copy could not be enqueued at all, and the
@@ -480,6 +489,13 @@ class AsyncIoWorker : public utils::CapacityWorker<Workload, QueuedChunk>
     // copy stage holds well under one buffer at the rates we have measured, and the pool never
     // shrinks, so headroom bought here is pinned for the life of the worker.
     unsigned _copy_depth = DefaultCopyDepth;
+
+    // RUNAI_STREAMER_PREPIN and RUNAI_STREAMER_PREPIN_BUFFERS, read with the engine, and whether this
+    // worker has asked its pool to prefill. Once per worker: the pool keeps what it pinned for the
+    // worker's life.
+    bool _prepin = false;
+    unsigned _prepin_buffers = 0;
+    bool _prefill_started = false;
 
     // Reads that landed no buffer and have not been issued. They hold their window slot, so the base
     // admits no more work for them, and resume_waiting() retries them on every turn.

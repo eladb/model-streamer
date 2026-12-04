@@ -150,6 +150,82 @@ Positive integer, at most 64. A larger value is capped, with a warning. Zero is 
 
 1
 
+### RUNAI_STREAMER_PREPIN
+
+Pins the first staging buffers of a load into a GPU before its first data read.
+
+A read from a file system into a GPU goes through pinned host staging buffers. Without this
+setting, each asynchronous reader pins its buffers one at a time, as its reads need them, on the
+thread that submits those reads. Set to `1`, `SafetensorsStreamer` asks the readers to pin their
+buffers before it reads the data: once it has read the safetensors headers, or, for a distributed
+load, where [RUNAI_STREAMER_PREPIN_ORDER](#runai_streamer_prepin_order) places it. One helper
+thread per reader pins them meanwhile, so the first data reads find buffers ready. It waits 1 ms
+between buffers, so the process's other CUDA calls are not held up behind the whole fill.
+
+It also changes how every staging buffer is pinned, including those pinned on demand. Each is
+mapped on a huge-page boundary, faulted in, and then registered with the CUDA driver (`cuMemHostRegister`),
+rather than allocated by the driver (`cuMemHostAlloc`). The driver call then only pins pages that
+already exist, so other CUDA calls of the process wait less behind it. If a registration fails,
+that buffer and every later one are allocated by the driver as without this setting.
+`RUNAI_STREAMER_PINNED_MEMORY_MODE=allocate` keeps the driver allocation.
+
+Each reader pins its whole window this way, at most
+[RUNAI_STREAMER_PREPIN_BUFFERS](#runai_streamer_prepin_buffers) buffers if that is set, never more
+than it would on demand, and no more than the load's files hold, so a small model pins only what
+it reads. The rest are pinned on demand, as without this setting. Under distributed streaming each
+rank asks for its share of the files. The buffers are released when the streamer is closed, as
+they are without this setting.
+
+Nothing is pinned for reads into host memory, from object storage, with `sync_buffered`, or for a
+load filtered with `tensor_names`, which pin on demand as before.
+
+A load that is pinned for and then reads through host memory instead (for example when the device
+ring does not fit in device memory, or when distributed streaming stages through the host) keeps
+those buffers pinned, unused, until the streamer is closed.
+
+#### Values accepted
+
+`1` - ON. Any other value, or unset, is OFF.
+
+#### Default value
+
+Unset (OFF)
+
+### RUNAI_STREAMER_PREPIN_BUFFERS
+
+The most staging buffers each reader pins ahead of its reads when
+[RUNAI_STREAMER_PREPIN](#runai_streamer_prepin) is `1`. Read only then. A buffer holds one read
+chunk; unset, a reader pins its whole window, which is its queue depth plus its copy depth in
+buffers.
+
+#### Values accepted
+
+Positive integer value. `0` is read as `1`.
+
+#### Default value
+
+Unset (the whole window)
+
+### RUNAI_STREAMER_PREPIN_ORDER
+
+When a distributed load starts pinning, relative to building the distribution group and its NCCL
+(or XCCL) communicator, with [RUNAI_STREAMER_PREPIN](#runai_streamer_prepin) set to `1`. Read only
+then. A process that registers host memory while it builds a communicator may slow down both.
+
+#### Values accepted
+
+- `before` - before the safetensors headers are read. The group is built once the pins are done, or
+  after 2 seconds if they are not.
+- `with` - after the headers, while the group is built.
+- `after` - once the group is built. The reads wait for the group too, even under
+  [RUNAI_STREAMER_OVERLAP_GROUP](#runai_streamer_overlap_group).
+
+Any other value is read as `before`, with a warning.
+
+#### Default value
+
+`before`
+
 ### RUNAI_STREAMER_CHUNK_BYTESIZE
 
 Controls the maximum size of memory each OS thread reads from the file at once.
@@ -595,6 +671,62 @@ String `0` or `1`
 #### Default value
 
 `0`
+
+### RUNAI_STREAMER_OVERLAP_GROUP
+
+Builds the distribution group while each rank reads its own share, under distributed streaming.
+
+Without this setting, the ranks create the distribution group and run its first collective, which
+builds the NCCL (or XCCL) communicator, before any rank reads its share of the files. Set to `1`,
+each rank builds the group and its communicator on a thread of its own, from the start of
+`SafetensorsStreamer.stream_files`, before the safetensors headers are read. The ranks agree the
+smallest free device memory over the gloo group that discovered the local ranks, and each rank
+starts reading its share into its ring. Its tensors go to the caller buffer by buffer as they are
+read, without waiting for the group, until the group is ready or the rank has handed over
+[RUNAI_STREAMER_OVERLAP_HOLD](#runai_streamer_overlap_hold) buffers. Only the exchange of tensors
+between the ranks waits for the group. The buffers handed over before it are sent first, each in
+its turn, and the rank's later tensors come out with that exchange.
+
+Each buffer handed over before the group, except the last, is copied to a separate device buffer,
+and its ring buffer is read into again at once, so the reads do not stop while the copies wait to
+be sent. A copy is freed once it has been sent. The last buffer stays in the ring until it is sent.
+A rank that reads into host memory and copies to the device hands over only its first buffer. A
+rank that is waiting for its next buffer when the group is ready takes the group without waiting
+for that buffer.
+
+If the group cannot be created, the rank waits for the reads it started and streams the rest of
+the load without distribution, leaving out the tensors it already handed over. Without this
+setting a rank that cannot create the group streams the whole load without distribution.
+
+#### Values accepted
+
+`1` - ON. Any other value, or unset, is OFF.
+
+#### Default value
+
+Unset (OFF)
+
+### RUNAI_STREAMER_OVERLAP_HOLD
+
+The most buffers of its own a rank hands over before the distribution group is ready, with
+[RUNAI_STREAMER_OVERLAP_GROUP](#runai_streamer_overlap_group) on. Read only with that setting on.
+
+All but the last are copied out of the ring, so this costs up to `RUNAI_STREAMER_OVERLAP_HOLD - 1`
+ring buffers of device memory on top of the ring. The copies count against the same budget as the
+ring, set by [RUNAI_STREAMER_DEVICE_MEMORY_FRACTION](#runai_streamer_device_memory_fraction) and
+[RUNAI_STREAMER_DEVICE_MEMORY_LIMIT](#runai_streamer_device_memory_limit): where the budget has
+no room for them beside the ring and the buffers the rank receives into, a rank copies fewer. A
+rank that cannot allocate a copy keeps that buffer in the ring and hands over no more.
+
+`1` hands over the first buffer only, and copies nothing.
+
+#### Values accepted
+
+A positive integer. Any other value is read as the default, with a warning.
+
+#### Default value
+
+`4`
 
 ### RUNAI_STREAMER_GCS_USE_GRPC
 

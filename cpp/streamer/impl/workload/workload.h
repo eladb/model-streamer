@@ -7,9 +7,12 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
+#include <optional>
 #include <vector>
 #include "common/device/device.h"
 #include "streamer/impl/batch/batch.h"
+#include "streamer/impl/config/config/config.h"
 #include "common/response_code/response_code.h"
 
 namespace runai::llm::streamer::impl
@@ -29,6 +32,23 @@ struct Workload
     // and the worker adopts the answer. Without this a long-lived streamer - checkpoint restore, many
     // submissions on one streamer - would keep a provisional block for the life of the process.
     size_t direct_block = 0;
+
+    // Set on a workload with no batches that asks the async worker it reaches to pin its staging
+    // buffers ahead of a submission (RUNAI_STREAMER_PREPIN). It reads nothing and owes no response.
+    struct Prefill
+    {
+        common::Device device;
+
+        // An upper bound on what the coming submissions read through this worker. 0 means unknown.
+        size_t bytesize = 0;
+
+        // Sizes the engine, as a batch's config would.
+        std::shared_ptr<const Config> config;
+
+        // Held until this workload's pins are done; Streamer::prepin_wait waits for the last copy to drop.
+        std::shared_ptr<void> until_pinned;
+    };
+    std::optional<Prefill> prefill;
 
     Workload() = default;
     Workload(Workload &&) = default;
