@@ -1196,6 +1196,9 @@ class _distributedStreamer:
     builder: Optional[_GroupBuilder] = None
     # The params get_chunks joins the group with, once it has handed over this rank's first slot.
     _join_params: Optional[_distributedStreamerParams] = None
+    # The direct source of the stream under way, which may be reading its next slot on a thread of
+    # its own.
+    reading_ahead: Optional[DirectDistributionSource] = None
 
     def __init__(self, file_streamer : FileStreamer) -> None:
         self.file_streamer = file_streamer
@@ -1204,9 +1207,6 @@ class _distributedStreamer:
         self.slot_shape = None
         self.receive_buffers = 0
         self.overlap_copies = 0
-        # The direct source of the stream under way, which may be reading its next slot on a thread
-        # of its own.
-        self.reading_ahead: Optional[DirectDistributionSource] = None
         self.rank_file_chunks_list = {} # post Partitioning FileChunks to be streamed by this rank
         self.rank_dicts_map = {} # maps post partitioning FileChunks.id and chunk index to the original FileChunks.id and chunk index and chunk size
         self.total_chunks_to_read = 0
