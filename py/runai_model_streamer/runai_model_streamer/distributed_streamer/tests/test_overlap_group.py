@@ -422,6 +422,19 @@ class TestTheGroupBuilder(unittest.TestCase):
                 builder.adopt(target)
         self.assertIs(target.distribution_group, self.group, "the exit poisons and releases it")
 
+    def test_its_failure_is_known_once_it_has_ended(self):
+        hold = threading.Event()
+        with self.patched(hold=hold, all_reduce=RuntimeError("the first collective timed out")):
+            builder = _GroupBuilder(builder_params("nccl"), torch.device("cpu"))
+            self.assertIsNone(builder.failure(), "still building")
+            hold.set()
+            builder.wait()
+            self.assertRegex(str(builder.failure()), "timed out")
+        with self.patched():
+            builder = _GroupBuilder(builder_params("gloo"), torch.device("cpu"))
+            builder.wait()
+            self.assertIsNone(builder.failure())
+
     def test_abandoning_a_build_in_progress_leaves_the_thread_to_retire_its_group(self):
         hold = threading.Event()
         with self.patched(hold=hold), \
@@ -739,16 +752,53 @@ class TestTheOuterStream(unittest.TestCase):
         streamer.stream_files([], None, "cpu", True)
         self.assertEqual(self.names(events), ["start_group", "decide", "plain_read"])
 
+    @staticmethod
+    def building(streamer, failure=None):
+        """A build under way, or one that ended with `failure`."""
+        streamer.distributed_streamer.builder = MagicMock(name="builder")
+        streamer.distributed_streamer.builder.failure.return_value = failure
+
     @patch.dict(os.environ, {OVERLAP: "1"})
-    def test_a_group_lost_before_the_reads_falls_back_to_a_plain_stream(self):
+    def test_a_failure_of_the_reads_is_raised_even_where_distribution_is_lost(self):
+        """The build can lose distribution for the job while the reads fail for a reason of their own."""
         streamer, events = self.streamer()
+        self.building(streamer)
         events.distributed_read.side_effect = RuntimeError("the ring could not be built")
         with patch.object(module, "_distribution_is_lost", return_value=True):
-            streamer.stream_files([], None, "cpu", True, owned=False)
-        self.assertFalse(streamer.is_distributed)
-        events.abandon_builder.assert_called_once_with()
-        events.release_group.assert_called_once_with(poisoned=True)
-        events.plain_read.assert_called_once_with([], None, "cpu", owned=False, ring_buffers=None)
+            with self.assertRaisesRegex(RuntimeError, "the ring could not be built") as raised:
+                streamer.stream_files([], None, "cpu", True, owned=False)
+        self.assertIsNone(raised.exception.__cause__)
+        events.plain_read.assert_not_called()
+        events.abandon_builder.assert_not_called()
+        events.release_group.assert_not_called()
+
+    @patch.dict(os.environ, {OVERLAP: "1"})
+    def test_a_build_that_failed_as_well_is_chained_to_the_failure_of_the_reads(self):
+        streamer, events = self.streamer()
+        build_failure = RuntimeError("the group could not be created")
+        self.building(streamer, build_failure)
+        events.distributed_read.side_effect = RuntimeError("the ring could not be built")
+        with patch.object(module, "_distribution_is_lost", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "the ring could not be built") as raised:
+                streamer.stream_files([], None, "cpu", True)
+        self.assertIs(raised.exception.__cause__, build_failure)
+        events.plain_read.assert_not_called()
+
+    @patch.dict(os.environ, {OVERLAP: "1"})
+    def test_a_failure_with_a_cause_of_its_own_keeps_it_and_the_failed_build_is_logged(self):
+        streamer, events = self.streamer()
+        self.building(streamer, RuntimeError("the group could not be created"))
+        own_cause = MemoryError("out of device memory")
+        reads_failure = RuntimeError("the ring could not be built")
+        reads_failure.__cause__ = own_cause
+        events.distributed_read.side_effect = reads_failure
+        with self.assertLogs(module.logger, level="WARNING") as logs, \
+                self.assertRaises(RuntimeError) as raised:
+            streamer.stream_files([], None, "cpu", True)
+        self.assertIs(raised.exception, reads_failure)
+        self.assertIs(raised.exception.__cause__, own_cause)
+        self.assertIn("the group could not be created", "\n".join(logs.output))
+        events.plain_read.assert_not_called()
 
     @patch.dict(os.environ, {OVERLAP: "1"})
     def test_any_other_failure_after_dispatch_is_raised(self):

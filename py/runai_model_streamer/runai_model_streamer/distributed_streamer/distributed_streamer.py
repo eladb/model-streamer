@@ -952,22 +952,18 @@ class DistributedStreamer:
                 self.distributed_streamer.stream_files(file_stream_requests, credentials, device,
                                                        self.params, owned=owned,
                                                        ring_buffers=ring_buffers, overlap=overlap)
-            except Exception:
-                # The inner stream has drained the reads it dispatched, so the plain stream can
-                # start on the same streamer.
-                if not (overlap and _distribution_is_lost()):
+            except Exception as error:
+                # Under the overlap the inner stream never takes the group, so its failure is never the
+                # build's; a build that failed as well is chained to it.
+                builder = self.distributed_streamer.builder if overlap else None
+                failure = builder.failure() if builder is not None else None
+                if failure is None:
                     raise
-                logger.warning(
-                    "[RunAI Streamer][Distributed] Warning: could not create the distribution "
-                    "group - fallback to non distributed streaming", exc_info=True)
-                self.distributed_streamer.abandon_builder()
-                self.distributed_streamer.release_group(poisoned=True)
-                self.is_distributed = False
-                self._plain_request = None
-                self.file_streamer.stream_files(
-                    file_stream_requests, credentials, device, owned=owned, ring_buffers=ring_buffers
-                )
-                built_ring = True
+                if error.__cause__ is None:
+                    raise error from failure
+                logger.warning("[RunAI Streamer][Distributed] the distribution group build failed as well",
+                               exc_info=failure)
+                raise
             else:
                 # A rank whose share of the partition is empty returns before building anything, leaving the
                 # iterator from the safetensors metadata read in place. Reporting THAT as the model ring is
@@ -2526,6 +2522,10 @@ class _GroupBuilder:
 
     def wait(self) -> None:
         self._thread.join()
+
+    def failure(self) -> Optional[BaseException]:
+        """What the build raised, once it has ended; None while it runs, or if it succeeded."""
+        return self._error if self.done() else None
 
     def adopt(self, target: _distributedStreamer) -> None:
         """Waits for the build and gives `target` the group, then raises whatever the build raised."""
