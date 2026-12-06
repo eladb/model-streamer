@@ -128,6 +128,11 @@ class DeviceWriterClient
     // went away. A buffer lost here shrinks the pool for the life of the worker.
     void release(const StagingBuffer & buffer);
 
+    // StagingPool::prefilling() and StagingPool::arm_wake(); false before take() or prefill() has
+    // built the pool.
+    bool prefilling() const;
+    bool arm_wake(int & fd);
+
     // The memory a StagingBuffer::slab index names, for a reader that offers it to the kernel.
     //
     // ASKED WHEN NEEDED rather than carried on the buffer: a slab's geometry is used once per slab, so

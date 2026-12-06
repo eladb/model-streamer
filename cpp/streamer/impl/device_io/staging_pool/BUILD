@@ -14,6 +14,7 @@ runai_cc_auto_library(
         "//device",
         "//device/owned",
         "//utils/deque",
+        "//utils/event_fd",
         "//utils/logging",
     ],
 )

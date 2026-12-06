@@ -7,6 +7,8 @@
 
 #include <gtest/gtest.h>
 
+#include <poll.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -1040,6 +1042,95 @@ TEST_F(StagingPoolTest, Teardown_Waits_For_A_Prefill_In_Progress)
     EXPECT_GE(_mock->host_allocs, 1u);
     EXPECT_EQ(_mock->host_frees.load(), _mock->host_allocs.load());
     EXPECT_TRUE(_mock->live_host.empty()) << "a slab pinned during teardown was never freed";
+}
+
+namespace
+{
+
+bool readable(int fd, int timeout_ms = 0)
+{
+    struct pollfd fds[1] = { { fd, POLLIN, 0 } };
+    return ::poll(fds, 1, timeout_ms) == 1;
+}
+
+} // namespace
+
+// A consumer that waits on other descriptors as well sleeps on arm_wake()'s until the prefill pins
+// a buffer, instead of asking the pool again and again.
+TEST_F(StagingPoolTest, An_Armed_Wake_Fires_Once_The_Prefill_Pins_A_Buffer)
+{
+    StagingPool pool(_mock, params(2, Buffer));
+
+    _mock->hold_host_allocs();
+    const ReleaseAllocs release{_mock};
+    pool.prefill(2);
+    ASSERT_TRUE(eventually([&]() { return _mock->host_allocs_held == 1; }));
+
+    int fd = -1;
+    ASSERT_TRUE(pool.arm_wake(fd));
+    ASSERT_GE(fd, 0);
+    EXPECT_FALSE(readable(fd, 20)) << "woke while the prefill was still pinning";
+
+    _mock->release_host_allocs();
+    EXPECT_TRUE(readable(fd, 5000)) << "the prefill pinned a buffer and the consumer slept on";
+
+    StagingBuffer buffer;
+    ASSERT_EQ(pool.try_acquire(buffer), common::ResponseCode::Success);
+    EXPECT_TRUE(buffer.valid());
+}
+
+// A buffer coming back and a stop wake an armed consumer too. Nothing is armed while a buffer is
+// free, without a prefill, or once the pool has stopped: try_acquire() already has its answer.
+TEST_F(StagingPoolTest, A_Release_Or_A_Stop_Wakes_An_Armed_Consumer)
+{
+    StagingPool pool(_mock, params(4, Buffer));
+
+    int fd = -1;
+    StagingBuffer buffer;
+    ASSERT_EQ(pool.try_acquire(buffer), common::ResponseCode::Success);
+    ASSERT_TRUE(buffer.valid());
+    EXPECT_FALSE(pool.arm_wake(fd)) << "armed with no prefill to wait for";
+
+    _mock->hold_host_allocs();
+    const ReleaseAllocs release{_mock};
+    pool.prefill(4);
+    ASSERT_TRUE(eventually([&]() { return _mock->host_allocs_held == 1; }));
+
+    ASSERT_TRUE(pool.arm_wake(fd));
+    pool.release(buffer);
+    EXPECT_TRUE(readable(fd, 5000)) << "a buffer came back and the consumer slept on";
+    EXPECT_FALSE(pool.arm_wake(fd)) << "armed with a buffer free";
+
+    ASSERT_EQ(pool.try_acquire(buffer), common::ResponseCode::Success);
+    ASSERT_TRUE(buffer.valid());
+    ASSERT_TRUE(pool.arm_wake(fd));
+    EXPECT_FALSE(readable(fd)) << "armed with the last wake still signalled";
+
+    pool.stop();
+    EXPECT_TRUE(readable(fd, 5000)) << "the pool stopped and the consumer slept on";
+    EXPECT_FALSE(pool.arm_wake(fd)) << "armed on a stopped pool";
+
+    pool.release(buffer);
+}
+
+// A prefill that ends without pinning anything leaves the consumer to pin on demand, so its end wakes
+// the consumer as a buffer would.
+TEST_F(StagingPoolTest, A_Prefill_That_Ends_Without_A_Buffer_Wakes_An_Armed_Consumer)
+{
+    _mock->fail_host_alloc_at = 1;
+    StagingPool pool(_mock, params(4, Buffer));
+
+    _mock->hold_host_allocs();
+    const ReleaseAllocs release{_mock};
+    pool.prefill(4);
+    ASSERT_TRUE(eventually([&]() { return _mock->host_allocs_held == 1; }));
+
+    int fd = -1;
+    ASSERT_TRUE(pool.arm_wake(fd));
+    _mock->release_host_allocs();
+    EXPECT_TRUE(readable(fd, 5000)) << "the prefill ended and the consumer slept on";
+    EXPECT_FALSE(pool.prefilling());
+    EXPECT_EQ(pool.created(), 0u);
 }
 
 } // namespace runai::llm::streamer::impl

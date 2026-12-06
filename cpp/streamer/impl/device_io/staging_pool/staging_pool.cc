@@ -195,6 +195,8 @@ void StagingPool::publish(device::OwnedPinned slab, size_t bytesize, unsigned pe
         _free.push_back(buffer.index);
     }
 
+    wake();
+
     // Once per slab, so bounded by the ceiling and not by traffic. Pinned memory is never given
     // back, so this line is the record of what a run settled on - and the only way to see that a
     // pool grew past what its window needed.
@@ -319,6 +321,7 @@ void StagingPool::prefill_slabs()
         // read can report it.
         _prefill_left = 0;
         until_pinned.swap(_until_pinned);
+        wake();
 
         if (code != common::ResponseCode::Success)
         {
@@ -502,6 +505,7 @@ void StagingPool::release(const StagingBuffer & buffer)
         }
 
         _free.push_back(buffer.index);
+        wake();
     }
 
     _ready.notify_one();
@@ -512,9 +516,45 @@ void StagingPool::stop()
     {
         const std::lock_guard<std::mutex> guard(_mutex);
         _stopped = true;
+        wake();
     }
 
     _ready.notify_all();
+}
+
+bool StagingPool::arm_wake(int & fd)
+{
+    const std::lock_guard<std::mutex> guard(_mutex);
+
+    if (_stopped || !_free.empty() || !prefill_pending())
+    {
+        return false;
+    }
+
+    if (_wake == nullptr)
+    {
+        _wake = std::make_unique<utils::EventFd>();
+    }
+
+    if (_wake->fd() < 0)
+    {
+        return false;
+    }
+
+    // A signal left by an earlier arming whose consumer woke for something else.
+    _wake->drain();
+    _wake_armed = true;
+    fd = _wake->fd();
+    return true;
+}
+
+void StagingPool::wake()
+{
+    if (_wake_armed)
+    {
+        _wake_armed = false;
+        _wake->signal();
+    }
 }
 
 size_t StagingPool::buffer_bytesize() const

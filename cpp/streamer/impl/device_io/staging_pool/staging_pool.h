@@ -19,6 +19,7 @@
 #include "device/device.h"
 #include "device/owned/owned.h"
 #include "utils/deque/deque.h"
+#include "utils/event_fd/event_fd.h"
 
 namespace runai::llm::streamer::impl
 {
@@ -149,6 +150,12 @@ class StagingPool
     // StreamWaiter that has already stopped.
     void stop();
 
+    // For a consumer that waits on other descriptors too, while try_acquire() finds no buffer because
+    // a prefill is pending: true, with `fd` polling readable once a buffer is free, the prefill has
+    // ended or the pool has stopped. False, arming nothing, when one of those holds already. The
+    // descriptor is the pool's.
+    bool arm_wake(int & fd);
+
     // What one buffer holds. A caller must never read more than this into one, so the size belongs
     // here rather than being carried separately and kept in step by hand.
     size_t buffer_bytesize() const;
@@ -203,6 +210,9 @@ class StagingPool
     // A buffer that is free right now, or false. CALLER HOLDS THE LOCK.
     bool hand_out(StagingBuffer & out);
 
+    // Signals an armed arm_wake() descriptor. CALLER HOLDS THE LOCK.
+    void wake();
+
     // A pool that has no buffer and can never make one - no size, or a window of none. Told apart
     // from "at the ceiling" by the pool being EMPTY: nothing was ever handed out, so no release can
     // ever come, and acquire() would wait for something that cannot happen.
@@ -217,6 +227,10 @@ class StagingPool
     mutable std::mutex _mutex;
     std::condition_variable _ready;
     bool _stopped = false;
+
+    // Made by the first arm_wake().
+    std::unique_ptr<utils::EventFd> _wake;
+    bool _wake_armed = false;
 
     // Held as owners rather than freed by hand in the destructor, so a throw part-way through
     // registration cannot leak a slab, and so the rule that they are released is a property of the

@@ -211,6 +211,16 @@ void DeviceWriterClient::release(const StagingBuffer & buffer)
     _pool->release(buffer);
 }
 
+bool DeviceWriterClient::prefilling() const
+{
+    return _pool != nullptr && _pool->prefilling();
+}
+
+bool DeviceWriterClient::arm_wake(int & fd)
+{
+    return _pool != nullptr && _pool->arm_wake(fd);
+}
+
 unsigned DeviceWriterClient::devices() const
 {
     return static_cast<unsigned>(_channels.size());
