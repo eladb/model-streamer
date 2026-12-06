@@ -553,6 +553,11 @@ common::ResponseCode Streamer::async_request(
 
 common::ResponseCode Streamer::prepin(const std::vector<std::string> & paths, size_t bytesize, common::Device device)
 {
+    {
+        const std::lock_guard<std::mutex> guard(_prepin_mutex);
+        _prepin.reset();
+    }
+
     if (!Config::prepin() || !reads_through_staging(device))
     {
         return common::ResponseCode::Success;
