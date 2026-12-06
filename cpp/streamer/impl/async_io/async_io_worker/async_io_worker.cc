@@ -13,6 +13,7 @@
 #include "posix_io/completion_mapper/completion_mapper.h"
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -985,7 +986,10 @@ void AsyncIoWorker::drain_batch(std::atomic<bool> & stopped)
 
     // Copies that landed while this thread was elsewhere. Blocking only when no read is outstanding:
     // there is then nothing else to wait for, and without it the pool would spin on has_deferred_work.
-    drain_copies(_issued == 0);
+    // Not for reads waiting on the prefill: its next buffer must wake this thread too, and the sleep
+    // at the end of the turn waits for either.
+    const bool for_the_prefill = waiting_for_the_prefill();
+    drain_copies(_issued == 0 && !for_the_prefill);
 
     // EVERY TURN, not only after a copy reports. A buffer also comes back when a copy could not be
     // issued at all and when a read failed - neither queues a completion - so tying this to
@@ -1091,12 +1095,22 @@ void AsyncIoWorker::drain_batch(std::atomic<bool> & stopped)
     const auto mode = (_issued > 0 && (window_full || nothing_to_stage))
                     ? posix_io::WaitMode::Block : posix_io::WaitMode::NonBlocking;
 
+    // Asked before the harvest, so that a read completing after it still wakes the sleep below.
+    const bool may_sleep = for_the_prefill && mode == posix_io::WaitMode::NonBlocking;
+    const int completions = may_sleep && _issued > 0 ? _engine->completion_fd() : -1;
+
     unsigned count = 0;
     const auto ret = _engine->wait_for_completions(_completions.data(), _completions.size(), count, mode, WaitTimeoutMs);
     if (ret != common::ResponseCode::Success)
     {
         LOG(ERROR) << "Failed to harvest completions: " << ret;
         abort_all(ret);
+        return;
+    }
+
+    if (may_sleep && count == 0)
+    {
+        sleep_for_the_prefill(completions);
         return;
     }
 
@@ -1315,7 +1329,9 @@ void AsyncIoWorker::start_prefill(common::Device device, size_t reads, std::shar
     {
         // Nothing is pinned ahead, and the first read opens the device itself and reports this there.
         LOG(WARNING) << "[RunAI Streamer] prepin cannot pin staging buffers for " << device << ": " << code;
+        return;
     }
+    _prefill_pending = true;
 }
 
 bool AsyncIoWorker::issue_copy(posix_io::RequestId id, const InflightChunk & entry, const Batch & batch)
@@ -1375,6 +1391,58 @@ bool AsyncIoWorker::drain_copies(bool wait)
     }
 
     return any;
+}
+
+bool AsyncIoWorker::waiting_for_the_prefill()
+{
+    if (_waiting.empty() || !_prefill_pending)
+    {
+        return false;
+    }
+
+    _prefill_pending = _device_out->prefilling();
+    return _prefill_pending;
+}
+
+void AsyncIoWorker::sleep_for_the_prefill(int completions)
+{
+    if (_waiting.empty() || (_issued > 0 && completions < 0))
+    {
+        return;
+    }
+
+    int buffers = -1;
+    if (!_device_out->arm_wake(buffers))
+    {
+        return;
+    }
+
+    int copies = -1;
+    if (_copies_issued > 0)
+    {
+        if (_copy_wake == nullptr)
+        {
+            _copy_wake = std::make_unique<utils::EventFd>();
+        }
+
+        // Drained before arming: a signal from an earlier sleep that woke for something else.
+        _copy_wake->drain();
+        if (_copy_wake->fd() < 0 || !_copies.arm(*_copy_wake))
+        {
+            return;
+        }
+        copies = _copy_wake->fd();
+    }
+
+    // Three slots whatever is armed, so the count is a constant: poll skips a negative descriptor.
+    struct pollfd fds[3] = {
+        { buffers, POLLIN, 0 },
+        { _issued > 0 ? completions : -1, POLLIN, 0 },
+        { copies, POLLIN, 0 },
+    };
+
+    // Woken, timed out or interrupted alike: the next turn finds out which.
+    ::poll(fds, 3, static_cast<int>(WaitTimeoutMs));
 }
 
 void AsyncIoWorker::complete_copy(posix_io::RequestId id, common::ResponseCode ret)

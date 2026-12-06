@@ -30,6 +30,7 @@
 #include "streamer/impl/workload/workload.h"
 #include "utils/capacity_worker/capacity_worker.h"
 #include "utils/deque/deque.h"
+#include "utils/event_fd/event_fd.h"
 
 namespace runai::llm::streamer::impl
 {
@@ -278,6 +279,15 @@ class AsyncIoWorker : public utils::CapacityWorker<Workload, QueuedChunk>
     // only while a copy is outstanding - one is then guaranteed to arrive.
     bool drain_copies(bool wait);
 
+    // Reads are waiting for a buffer while the prefill may still pin one. Asks the pool only until
+    // it reports the prefill over.
+    bool waiting_for_the_prefill();
+
+    // Sleeps, at most WaitTimeoutMs, until the pool has a buffer or ends its prefill, a read completes
+    // or a copy lands; returns at once where one of those could not wake it. `completions` is the
+    // engine's completion_fd(), asked before this turn's harvest.
+    void sleep_for_the_prefill(int completions);
+
     // Account a chunk whose copy has retired: answer its tasks, free its window slot.
     void complete_copy(posix_io::RequestId id, common::ResponseCode ret);
 
@@ -497,6 +507,9 @@ class AsyncIoWorker : public utils::CapacityWorker<Workload, QueuedChunk>
     unsigned _prepin_buffers = 0;
     bool _prefill_started = false;
 
+    // From the start of this worker's prefill until the pool first reports it over.
+    bool _prefill_pending = false;
+
     // Reads that landed no buffer and have not been issued. They hold their window slot, so the base
     // admits no more work for them, and resume_waiting() retries them on every turn.
     //
@@ -504,6 +517,10 @@ class AsyncIoWorker : public utils::CapacityWorker<Workload, QueuedChunk>
     // not be issued and from a failed read, and neither of those reports anything. Cleared by
     // abort_all(), which drops the records these name.
     std::deque<posix_io::RequestId> _waiting;
+
+    // What _copies signals while sleep_for_the_prefill() has it armed. Made by the first sleep, and
+    // declared first so that it outlives the deque.
+    std::unique_ptr<utils::EventFd> _copy_wake;
 
     // Filled by the StreamWaiter's thread, drained by this one. A completion cannot be accounted where
     // it is reported: answering a task and freeing a window slot are this thread's business.

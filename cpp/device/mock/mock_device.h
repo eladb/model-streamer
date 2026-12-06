@@ -121,9 +121,10 @@ class MockDevice : public Device
     void hold_copies();
     void release_copies();
 
-    // HOLD every host_alloc until release_host_allocs(), before it counts or allocates anything, so a
-    // test can keep a pin in progress. host_allocs_held is how many callers are waiting right now.
-    void hold_host_allocs();
+    // HOLD every host_alloc after the next `after` until release_host_allocs(), before it counts or
+    // allocates anything, so a test can keep a pin in progress. host_allocs_held is how many callers
+    // are waiting right now.
+    void hold_host_allocs(unsigned after = 0);
     void release_host_allocs();
     std::atomic<unsigned> host_allocs_held{0};
 
@@ -151,6 +152,7 @@ class MockDevice : public Device
     std::mutex _alloc_hold_mutex;
     std::condition_variable _alloc_hold;
     bool _allocs_held = false;
+    unsigned _allocs_let_through = 0;
 
     mutable std::mutex _mutex;
     std::map<void *, size_t> _live_bytes;   // the size of each pointer in live_host

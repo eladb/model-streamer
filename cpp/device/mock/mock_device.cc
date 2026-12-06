@@ -51,9 +51,16 @@ common::ResponseCode MockDevice::host_alloc(size_t bytesize, void ** ptr)
 {
     {
         std::unique_lock<std::mutex> lock(_alloc_hold_mutex);
-        ++host_allocs_held;
-        _alloc_hold.wait(lock, [this]() { return !_allocs_held; });
-        --host_allocs_held;
+        if (_allocs_held && _allocs_let_through > 0)
+        {
+            --_allocs_let_through;
+        }
+        else
+        {
+            ++host_allocs_held;
+            _alloc_hold.wait(lock, [this]() { return !_allocs_held; });
+            --host_allocs_held;
+        }
     }
 
     const std::lock_guard<std::mutex> guard(_mutex);
@@ -113,10 +120,11 @@ common::ResponseCode MockDevice::host_free(void * ptr)
     return common::ResponseCode::Success;
 }
 
-void MockDevice::hold_host_allocs()
+void MockDevice::hold_host_allocs(unsigned after)
 {
     const std::lock_guard<std::mutex> guard(_alloc_hold_mutex);
     _allocs_held = true;
+    _allocs_let_through = after;
 }
 
 void MockDevice::release_host_allocs()

@@ -2852,4 +2852,169 @@ TEST(AsyncIoWorkerPrepin, A_Prefill_That_Cannot_Open_The_Device_Leaves_It_To_The
     EXPECT_EQ(mock->opens, 2u) << "the prefill's open, then the first read's";
 }
 
+namespace
+{
+
+// The device the worker opens for cuda:0, opened ahead of it so that a test can hold its pins before
+// the worker's prefill makes any.
+std::shared_ptr<device::MockDevice> open_first(device::MockBackend & mock)
+{
+    std::shared_ptr<device::Device> opened;
+    EXPECT_EQ(mock.open_device(0, opened), common::ResponseCode::Success);
+    return mock.opened(0);
+}
+
+// Declared after the driver, so that a failed assertion cannot leave the pool's threads held while
+// the worker is destroyed.
+struct Unhold
+{
+    ~Unhold()
+    {
+        device->release_host_allocs();
+        device->release_copies();
+    }
+
+    std::shared_ptr<device::MockDevice> device;
+};
+
+unsigned turns_in(DeviceDriver & driver, std::chrono::milliseconds period)
+{
+    unsigned turns = 0;
+    const auto until = std::chrono::steady_clock::now() + period;
+    while (std::chrono::steady_clock::now() < until)
+    {
+        driver.route();
+        ++turns;
+    }
+    return turns;
+}
+
+} // namespace
+
+// Reads waiting for a buffer the prefill has yet to pin put the worker to sleep, not into a loop of
+// empty turns, and the pin that brings their buffer wakes it.
+TEST(AsyncIoWorkerPrepin, Reads_Waiting_For_The_Prefill_Sleep_Until_It_Pins_Their_Buffer)
+{
+    const utils::temp::Env prepin("RUNAI_STREAMER_PREPIN", "1");
+
+    auto mock = std::make_shared<device::MockBackend>();
+    const auto device = open_first(*mock);
+    ASSERT_NE(device, nullptr);
+
+    Fixture fixture({ ChunkSize, ChunkSize, ChunkSize });
+    DeviceDriver driver(mock, 8);
+    device->hold_host_allocs();
+    const Unhold unhold{ device };
+
+    driver.execute(fixture.workload("", common::Device::cuda(0)));
+    wait_until([&]() { return device->host_allocs_held == 1; });
+    ASSERT_EQ(device->host_allocs_held, 1u);
+    ASSERT_EQ(driver.worker.waiting_for_a_buffer(), 3u);
+
+    const unsigned turns = turns_in(driver, std::chrono::milliseconds(200));
+    EXPECT_LE(turns, 20u) << turns << " turns in 200 ms while every read waited for the prefill";
+    EXPECT_EQ(driver.worker.waiting_for_a_buffer(), 3u);
+    EXPECT_TRUE(driver.in_flight().empty());
+
+    // Released 10 ms into the turn, which would take 50 ms if only its timeout ended the sleep.
+    std::thread releaser([&device]()
+                         {
+                             std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                             device->release_host_allocs();
+                         });
+    const auto start = std::chrono::steady_clock::now();
+    driver.route();
+    const auto woke_after_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+    releaser.join();
+    EXPECT_LT(woke_after_ms, 40) << "the pin did not wake the worker";
+
+    for (unsigned i = 0; i < 500 && driver.in_flight().size() < 3; ++i)
+    {
+        driver.route();
+    }
+    ASSERT_EQ(driver.in_flight().size(), 3u);
+
+    driver.engine->complete_all();
+    driver.route();
+    driver.settle();
+
+    for (const auto & r : drain_responses(*fixture.responder, 3))
+    {
+        EXPECT_EQ(r.ret, common::ResponseCode::Success);
+    }
+    EXPECT_EQ(fixture.got_at(0, 3 * ChunkSize), fixture.expected_at(0, 3 * ChunkSize));
+}
+
+// The same with the prefill's only buffer so far held by a copy that has not landed: the worker
+// sleeps until one of them moves, then gives every read its buffer.
+TEST(AsyncIoWorkerPrepin, Reads_Waiting_Behind_A_Copy_And_The_Prefill_Sleep_Until_Either_Moves)
+{
+    const utils::temp::Env prepin("RUNAI_STREAMER_PREPIN", "1");
+
+    auto mock = std::make_shared<device::MockBackend>();
+    const auto device = open_first(*mock);
+    ASSERT_NE(device, nullptr);
+
+    // A buffer the size of a slab, so that each pin brings one. The reads themselves stay small.
+    constexpr size_t SlabChunk = 16ul << 20;
+    Fixture first({ ChunkSize });
+    Fixture second({ ChunkSize });
+    Fixture third({ ChunkSize });
+    for (auto * fixture : { &first, &second, &third })
+    {
+        fixture->config->fs_async_chunk_bytesize = SlabChunk;
+    }
+
+    DeviceDriver driver(mock, 8);
+    device->hold_host_allocs(1);
+    device->hold_copies();
+    const Unhold unhold{ device };
+
+    driver.execute(prefill_workload(first, common::Device::cuda(0), 3 * SlabChunk));
+    for (auto * fixture : { &first, &second, &third })
+    {
+        driver.execute(fixture->workload("", common::Device::cuda(0)));
+    }
+    for (unsigned i = 0; i < 500 && driver.in_flight().empty(); ++i)
+    {
+        driver.route();
+    }
+    ASSERT_EQ(driver.in_flight().size(), 1u) << "one read for the one buffer pinned";
+    wait_until([&]() { return device->host_allocs_held == 1; });
+    ASSERT_EQ(device->host_allocs_held, 1u);
+
+    driver.engine->complete_all();
+    for (unsigned i = 0; i < 500 && device->copies == 0; ++i)
+    {
+        driver.route();
+    }
+    ASSERT_EQ(device->copies, 1u);
+
+    const unsigned turns = turns_in(driver, std::chrono::milliseconds(200));
+    EXPECT_LE(turns, 20u) << turns << " turns in 200 ms while the reads waited for a copy and the prefill";
+    EXPECT_EQ(driver.worker.waiting_for_a_buffer(), 2u);
+
+    device->release_copies();
+    device->release_host_allocs();
+    for (unsigned i = 0; i < 500 && driver.in_flight().size() < 2; ++i)
+    {
+        driver.route();
+    }
+    ASSERT_EQ(driver.in_flight().size(), 2u);
+
+    driver.engine->complete_all();
+    driver.route();
+    driver.settle();
+
+    for (auto * fixture : { &first, &second, &third })
+    {
+        for (const auto & r : drain_responses(*fixture->responder, 1))
+        {
+            EXPECT_EQ(r.ret, common::ResponseCode::Success);
+        }
+        EXPECT_EQ(fixture->got_at(0, ChunkSize), fixture->expected_at(0, ChunkSize));
+    }
+}
+
 }; // namespace runai::llm::streamer::impl
