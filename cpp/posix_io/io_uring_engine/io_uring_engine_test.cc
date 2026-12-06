@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -160,6 +161,12 @@ std::vector<Completion> reap(IoUringEngine & engine, unsigned count)
     return out;
 }
 
+bool readable(int fd, int timeout_ms = 0)
+{
+    struct pollfd fds[1] = { { fd, POLLIN, 0 } };
+    return ::poll(fds, 1, timeout_ms) == 1;
+}
+
 } // namespace
 
 // The ring's real size, not the requested one. io_uring rounds entries up to a power of two, and the
@@ -218,6 +225,30 @@ TEST(IoUringEngine, Reads_A_File)
     EXPECT_FALSE(completions[0].failed());
     EXPECT_EQ(completions[0].bytes_transferred(), buffer.size());
     EXPECT_EQ(buffer, fixture.expected_at(8192, buffer.size()));
+}
+
+// What a caller polls beside its own descriptors: readable once a read completes, and no longer once
+// that completion is reaped.
+TEST(IoUringEngine, Its_Completion_Fd_Is_Readable_While_A_Completion_Waits)
+{
+    SKIP_WITHOUT_RING();
+
+    Fixture fixture(64 << 10);
+    std::vector<char> buffer(4096);
+    IoUringEngine engine(config_with(8));
+
+    const int fd = engine.completion_fd();
+    ASSERT_GE(fd, 0);
+    EXPECT_FALSE(readable(fd)) << "readable with nothing in flight";
+
+    ASSERT_EQ(engine.stage(1, fixture.ref(), 0, buffer.size(), buffer.data()), common::ResponseCode::Success);
+    unsigned issued = 0;
+    ASSERT_EQ(engine.flush(issued), common::ResponseCode::Success);
+    EXPECT_TRUE(readable(fd, 5000)) << "a completed read did not wake a poll";
+
+    ASSERT_EQ(reap(engine, 1).size(), 1u);
+    EXPECT_EQ(engine.completion_fd(), fd);
+    EXPECT_FALSE(readable(fd)) << "still readable once its completion was reaped";
 }
 
 // The same read, through a REGISTERED buffer. Same bytes, or the optimisation is worse than useless.

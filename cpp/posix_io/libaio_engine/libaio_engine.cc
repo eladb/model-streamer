@@ -52,6 +52,10 @@ int error_of(int ret)
 // belongs to the engine that has one.
 constexpr size_t SubmitBatch = 1;
 
+// IOCB_FLAG_RESFD, which io_set_eventfd sets. linux/aio_abi.h names it, but defines its own struct
+// iocb beside libaio's.
+constexpr unsigned ResfdFlag = 1u << 0;
+
 uint64_t now_nanos()
 {
     struct timespec ts;
@@ -229,8 +233,42 @@ common::ResponseCode LibaioEngine::stage(RequestId id, FileRef file, size_t offs
     io_prep_pread(iocb, file.fd, buffer, bytesize, static_cast<long long>(offset));
     iocb->data = reinterpret_cast<void *>(static_cast<uintptr_t>(id));
 
+    // Never -1: the kernel refuses a read that names a descriptor it cannot signal.
+    if (_completion_event != nullptr && _completion_event->fd() >= 0)
+    {
+        io_set_eventfd(iocb, _completion_event->fd());
+    }
+
     _pending.push_back(iocb);
     return common::ResponseCode::Success;
+}
+
+int LibaioEngine::completion_fd()
+{
+    if (_completion_event == nullptr)
+    {
+        _completion_event = std::make_unique<utils::EventFd>();
+        if (_completion_event->fd() >= 0)
+        {
+            for (auto * iocb : _pending)
+            {
+                io_set_eventfd(iocb, _completion_event->fd());
+            }
+            _unsignalled = _depth - static_cast<unsigned>(_free.size() + _pending.size());
+        }
+    }
+
+    if (_completion_event->fd() < 0 || _unsignalled > 0)
+    {
+        return -1;
+    }
+
+    _completion_event->drain();
+    if (!_submit_failures.empty())
+    {
+        _completion_event->signal();
+    }
+    return _completion_event->fd();
 }
 
 common::ResponseCode LibaioEngine::flush(unsigned & out_issued, bool & out_deferred)
@@ -323,6 +361,11 @@ common::ResponseCode LibaioEngine::flush(unsigned & out_issued, bool & out_defer
             _submit_failures.push_back(completion);
             _pending.erase(_pending.begin());
             _free.push_back(head);
+
+            if (_completion_event != nullptr)
+            {
+                _completion_event->signal();
+            }
 
             // COUNTED, even though the kernel took nothing.
             //
@@ -487,9 +530,21 @@ common::ResponseCode LibaioEngine::wait_for_completions(Completion * out, unsign
         struct iocb * iocb = event.obj;
         ASSERT(iocb >= _iocbs.data() && iocb < _iocbs.data() + _iocbs.size())
             << "io_getevents returned an iocb this engine does not own";
+
+        if (_unsignalled > 0 && (iocb->u.c.flags & ResfdFlag) == 0)
+        {
+            --_unsignalled;
+        }
+
         _free.push_back(iocb);
 
         ++out_count;
+    }
+
+    // A full array may have left completions in the ring whose signals completion_fd() drained.
+    if (_completion_event != nullptr && ret == nr)
+    {
+        _completion_event->signal();
     }
 
     return common::ResponseCode::Success;

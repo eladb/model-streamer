@@ -8,13 +8,16 @@
 #include <gtest/gtest.h>
 
 #include <fcntl.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <set>
+#include <thread>
 #include <vector>
 
 #include "posix_io/alignment/alignment.h"
@@ -163,6 +166,12 @@ const Completion * completion_for(const std::vector<Completion> & completions, R
     const auto it = std::find_if(completions.begin(), completions.end(),
                                  [id](const Completion & c) { return c.id == id; });
     return it == completions.end() ? nullptr : &*it;
+}
+
+bool readable(int fd, int timeout_ms = 0)
+{
+    struct pollfd fds[1] = { { fd, POLLIN, 0 } };
+    return ::poll(fds, 1, timeout_ms) == 1;
 }
 
 } // namespace
@@ -385,6 +394,109 @@ TEST(LibaioEngine, A_Refused_Read_Does_Not_Block_The_Ones_Behind_It)
     // silently - leaves the count low, and quiesce() reports while the kernel still holds a buffer.
     EXPECT_EQ(total_issued, completions.size())
         << "every completion must have been counted by a flush, or the caller's in-flight count drifts";
+}
+
+// What a caller polls beside its own descriptors: readable once a read completes, and no longer once
+// the next call has drained it and a wait has reaped everything there was.
+TEST(LibaioEngine, Its_Completion_Fd_Is_Readable_Once_A_Read_Completes)
+{
+    Fixture fixture(64 * 1024);
+    std::vector<char> got(1024);
+    LibaioEngine engine(config_with(8));
+
+    const int fd = engine.completion_fd();
+    ASSERT_GE(fd, 0);
+    EXPECT_FALSE(readable(fd)) << "readable with nothing in flight";
+
+    ASSERT_EQ(engine.stage(1, fixture.ref(), 0, got.size(), got.data()), common::ResponseCode::Success);
+    unsigned issued = 0;
+    ASSERT_EQ(engine.flush(issued), common::ResponseCode::Success);
+    EXPECT_TRUE(readable(fd, 5000)) << "a completed read did not wake a poll";
+
+    EXPECT_EQ(engine.completion_fd(), fd);
+    std::vector<Completion> completions(8);
+    unsigned count = 0;
+    ASSERT_EQ(engine.wait_for_completions(completions.data(), completions.size(), count, WaitMode::Block, 2000),
+              common::ResponseCode::Success);
+    ASSERT_EQ(count, 1u);
+    EXPECT_FALSE(completions[0].failed());
+    EXPECT_EQ(got, fixture.expected_at(0, got.size()));
+    EXPECT_FALSE(readable(fd)) << "readable with nothing left to reap";
+}
+
+// A wait that fills its array may have left completions in the ring, whose signals the descriptor no
+// longer holds, so it leaves the descriptor readable.
+TEST(LibaioEngine, A_Full_Harvest_Leaves_Its_Completion_Fd_Readable)
+{
+    Fixture fixture(64 * 1024);
+    std::vector<char> first(1024);
+    std::vector<char> second(1024);
+    LibaioEngine engine(config_with(8));
+
+    const int fd = engine.completion_fd();
+    ASSERT_GE(fd, 0);
+
+    ASSERT_EQ(engine.stage(1, fixture.ref(), 0, first.size(), first.data()), common::ResponseCode::Success);
+    ASSERT_EQ(engine.stage(2, fixture.ref(), 4096, second.size(), second.data()), common::ResponseCode::Success);
+    unsigned issued = 0;
+    ASSERT_EQ(engine.flush(issued), common::ResponseCode::Success);
+    ASSERT_EQ(issued, 2u);
+    ASSERT_TRUE(readable(fd, 5000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));   // for the second read to land as well
+
+    EXPECT_EQ(engine.completion_fd(), fd);
+    Completion one{};
+    unsigned count = 0;
+    ASSERT_EQ(engine.wait_for_completions(&one, 1, count, WaitMode::Block, 2000), common::ResponseCode::Success);
+    ASSERT_EQ(count, 1u);
+    EXPECT_TRUE(readable(fd)) << "a read left in the ring has nothing to wake a poll";
+
+    EXPECT_EQ(engine.completion_fd(), fd);
+    EXPECT_EQ(reap(engine, 1).size(), 1u);
+}
+
+// A read submitted before the descriptor existed never signals it, so none is offered until that read
+// has been reaped.
+TEST(LibaioEngine, No_Completion_Fd_Is_Offered_While_An_Earlier_Read_Is_In_Flight)
+{
+    Fixture fixture(64 * 1024);
+    std::vector<char> got(1024);
+    LibaioEngine engine(config_with(8));
+
+    ASSERT_EQ(engine.stage(1, fixture.ref(), 0, got.size(), got.data()), common::ResponseCode::Success);
+    unsigned issued = 0;
+    ASSERT_EQ(engine.flush(issued), common::ResponseCode::Success);
+
+    EXPECT_EQ(engine.completion_fd(), -1);
+
+    ASSERT_EQ(reap(engine, 1).size(), 1u);
+    EXPECT_GE(engine.completion_fd(), 0);
+}
+
+// No kernel event reports a read that io_submit refused, so the engine signals its completion itself,
+// and keeps it signalled until that completion is handed out.
+TEST(LibaioEngine, A_Refused_Read_Makes_Its_Completion_Fd_Readable)
+{
+    std::vector<char> got(256);
+    LibaioEngine engine(config_with(8));
+
+    const int fd = engine.completion_fd();
+    ASSERT_GE(fd, 0);
+
+    ASSERT_EQ(engine.stage(1, FileRef{ -1, false }, 0, got.size(), got.data()), common::ResponseCode::Success);
+    unsigned issued = 0;
+    ASSERT_EQ(engine.flush(issued), common::ResponseCode::Success);
+    EXPECT_TRUE(readable(fd));
+
+    EXPECT_EQ(engine.completion_fd(), fd);
+    EXPECT_TRUE(readable(fd)) << "drained with the refusal still to hand out";
+
+    const auto completions = reap(engine, 1);
+    ASSERT_EQ(completions.size(), 1u);
+    EXPECT_EQ(completions[0].res, -EBADF);
+
+    EXPECT_EQ(engine.completion_fd(), fd);
+    EXPECT_FALSE(readable(fd));
 }
 
 TEST(LibaioEngine, A_Short_Read_Is_Not_An_Error)

@@ -63,6 +63,9 @@ class IoUringEngine : public IoEngine
     common::ResponseCode wait_for_completions(Completion * out, unsigned max, unsigned & out_count,
                                       WaitMode mode, unsigned timeout_ms = 0) override;
 
+    // The ring's own descriptor, which polls readable while its completion queue holds anything.
+    int completion_fd() override;
+
     // Time spent inside io_uring_submit. Reported for the same reason libaio reports it, and so the
     // two can be compared: io_uring's submit is described as a ring append rather than work done
     // inline, and that is a claim worth checking rather than assuming.
