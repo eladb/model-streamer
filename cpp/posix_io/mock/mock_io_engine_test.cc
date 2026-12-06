@@ -7,6 +7,8 @@
 
 #include <gtest/gtest.h>
 
+#include <poll.h>
+
 #include <cerrno>
 #include <vector>
 
@@ -58,6 +60,12 @@ std::vector<Completion> drain(MockIoEngine & engine, WaitMode mode = WaitMode::N
 
     out.resize(count);
     return out;
+}
+
+bool readable(int fd)
+{
+    struct pollfd fds[1] = { { fd, POLLIN, 0 } };
+    return ::poll(fds, 1, 0) == 1;
 }
 
 } // namespace
@@ -484,6 +492,37 @@ TEST(MockIoEngine, DefaultLimitsImposeNoAlignment)
     EXPECT_EQ(engine.stage(1, FileRef{ 3, true }, 7, 13, dst.buffer() + 1), common::ResponseCode::Success);
 
     EXPECT_EQ(engine.misaligned_direct_stages(), 0u);
+}
+
+// A caller that polls this sleeps until the test completes a read, so it must be readable exactly
+// while a wait would hand one over.
+TEST(MockIoEngine, ItsCompletionFdIsReadableWhileAWaitWouldReturnACompletion)
+{
+    MockIoEngine engine(Depth);
+    Destination dst;
+
+    const int fd = engine.completion_fd();
+    ASSERT_GE(fd, 0);
+    EXPECT_FALSE(readable(fd));
+
+    engine.stage(1, FileRef{ 3, false }, 0, Bytes, dst.buffer());
+    unsigned issued = 0;
+    ASSERT_EQ(engine.flush(issued), common::ResponseCode::Success);
+    EXPECT_FALSE(readable(fd)) << "readable before anything completed";
+
+    engine.complete(1);
+    EXPECT_TRUE(readable(fd));
+
+    EXPECT_EQ(drain(engine).size(), 1u);
+    EXPECT_FALSE(readable(fd)) << "readable with nothing left to hand over";
+
+    engine.stage(2, FileRef{ 3, false }, 0, Bytes, dst.buffer());
+    ASSERT_EQ(engine.flush(issued), common::ResponseCode::Success);
+    engine.set_auto_complete_on_wait(1);
+    EXPECT_TRUE(readable(fd)) << "a wait would complete the read in flight";
+
+    EXPECT_EQ(drain(engine).size(), 1u);
+    EXPECT_FALSE(readable(fd));
 }
 
 }; // namespace runai::llm::streamer::posix_io

@@ -5,17 +5,21 @@
 
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <thread>
 #include <vector>
 
 #include "device/device.h"
 #include "device/owned/owned.h"
 #include "utils/deque/deque.h"
+#include "utils/event_fd/event_fd.h"
 
 namespace runai::llm::streamer::impl
 {
@@ -98,9 +102,10 @@ class StagingPool
 
     // A free buffer. Registers another slab when none is free and the ceiling allows. NEVER waits.
     //
-    // Success with an INVALID buffer means every buffer is in flight. It is not an error: an async
-    // engine treats it as one more reason not to submit and falls through to waiting for
-    // completions, which is the backpressure that bounds pinned memory.
+    // Success with an INVALID buffer means every buffer is in flight, or that a prefill is still
+    // pinning the next one. It is not an error: an async engine treats it as one more reason not to
+    // submit and falls through to waiting for completions, which is the backpressure that bounds
+    // pinned memory.
     common::ResponseCode try_acquire(StagingBuffer & out);
 
     // The same, but waits for a buffer to come back rather than reporting none. For a caller with
@@ -108,6 +113,23 @@ class StagingPool
     //
     // An invalid buffer means the pool was stopped.
     common::ResponseCode acquire(StagingBuffer & out);
+
+    // Grows the pool to `buffers` buffers ahead of demand on one thread of its own, bound to the
+    // device, and returns at once. Never past the ceiling.
+    //
+    // ONE thread: the driver serialises pinning within a process, so more threads pin no faster.
+    // It waits prefill_pause between pins: the process's other CUDA calls may queue on the lock a pin
+    // holds, and a thread that takes it again at once can keep them waiting until the prefill ends.
+    //
+    // The slab being pinned counts against the ceiling from the moment it is planned, and no consumer
+    // pins a slab while a prefill is pending: it takes a free buffer or reports none. So the pinned
+    // memory stays within the ceiling at every moment, as it does without a prefill.
+    //
+    // Called by the consumer, and once: a later call pins nothing more. The thread stops at stop(), at
+    // the first failed pin, or once the target is met; the destructor joins it.
+    // `until_pinned`, from any call, is held while a prefill is pending and dropped when it ends.
+    void prefill(unsigned buffers, std::shared_ptr<void> until_pinned = nullptr);
+    static constexpr std::chrono::milliseconds prefill_pause{1};
 
     // Hand a buffer back once its copy has landed. The StreamWaiter calls this.
     void release(const StagingBuffer & buffer);
@@ -127,6 +149,12 @@ class StagingPool
     // Wakes every acquire(), which then gets an invalid buffer. Without it one sleeps for a
     // StreamWaiter that has already stopped.
     void stop();
+
+    // For a consumer that waits on other descriptors too, while try_acquire() finds no buffer because
+    // a prefill is pending: true, with `fd` polling readable once a buffer is free, the prefill has
+    // ended or the pool has stopped. False, arming nothing, when one of those holds already. The
+    // descriptor is the pool's.
+    bool arm_wake(int & fd);
 
     // What one buffer holds. A caller must never read more than this into one, so the size belongs
     // here rather than being carried separately and kept in step by hand.
@@ -155,18 +183,35 @@ class StagingPool
     unsigned retired() const;
     unsigned created() const;
     unsigned slabs() const;
+    bool prefilling() const;
 
  private:
-    // How many buffers the next slab yields, and how many bytes that is. Zero when the pool is at its
-    // ceiling. CALLER HOLDS THE LOCK: it reads how many buffers exist.
-    unsigned plan_slab(size_t & bytesize) const;
+    // How many buffers the next slab yields, at most `limit`, and how many bytes that is. Zero when the
+    // pool is at its ceiling. CALLER HOLDS THE LOCK: it reads how many buffers exist.
+    unsigned plan_slab(size_t & bytesize, unsigned limit = std::numeric_limits<unsigned>::max()) const;
 
     // Pin a slab and hand out a buffer from it. Called with NO lock held - pinning 16 MiB takes about
     // 4 ms, and holding the lock across it would stall every release() that lands meanwhile.
     common::ResponseCode add_slab(size_t bytesize, unsigned per_slab, StagingBuffer & out);
 
+    // Cut `per_slab` buffers out of a pinned slab and make them free. CALLER HOLDS THE LOCK.
+    void publish(device::OwnedPinned slab, size_t bytesize, unsigned per_slab);
+
+    // Sets the target and starts the prefill thread, unless the pool already holds it. CALLER HOLDS
+    // THE LOCK.
+    void start_prefill(unsigned buffers);
+
+    // The prefill thread: plan a slab under the lock, pin it without, publish it, repeat.
+    void prefill_slabs();
+
+    // Whether the prefill thread is pinning a slab or will plan another. CALLER HOLDS THE LOCK.
+    bool prefill_pending() const;
+
     // A buffer that is free right now, or false. CALLER HOLDS THE LOCK.
     bool hand_out(StagingBuffer & out);
+
+    // Signals an armed arm_wake() descriptor. CALLER HOLDS THE LOCK.
+    void wake();
 
     // A pool that has no buffer and can never make one - no size, or a window of none. Told apart
     // from "at the ceiling" by the pool being EMPTY: nothing was ever handed out, so no release can
@@ -182,6 +227,10 @@ class StagingPool
     mutable std::mutex _mutex;
     std::condition_variable _ready;
     bool _stopped = false;
+
+    // Made by the first arm_wake().
+    std::unique_ptr<utils::EventFd> _wake;
+    bool _wake_armed = false;
 
     // Held as owners rather than freed by hand in the destructor, so a throw part-way through
     // registration cannot leak a slab, and so the rule that they are released is a property of the
@@ -212,6 +261,19 @@ class StagingPool
     // Slabs that must outlive this pool, by slab index. A retired buffer was cut from one of them and
     // the device may still be reading it.
     std::set<unsigned> _leaked_slabs;
+
+    // Buffers the prefill thread has planned and not yet published, which plan_slab counts against
+    // the ceiling, and buffers it has still to plan. Both are zero once the thread is done.
+    unsigned _reserved = 0;
+    unsigned _prefill_left = 0;
+    bool _prefill_requested = false;
+    std::chrono::steady_clock::time_point _prefill_start_time;
+
+    // Dropped OUTSIDE the lock: a token's destructor runs its owner's code.
+    std::vector<std::shared_ptr<void>> _until_pinned;
+
+    // Joined by the destructor before any slab is freed: it may still publish one.
+    std::thread _prefill_thread;
 };
 
 // Keeps pools alive past the worker that made them.

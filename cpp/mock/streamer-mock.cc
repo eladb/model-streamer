@@ -374,6 +374,33 @@ extern "C" int runai_file_streamer_fs_readers_per_mount(void * streamer, const c
     return static_cast<int>(runai::llm::streamer::common::ResponseCode::Success);
 }
 
+// Nothing to pin: the mock reads with pread into the caller's memory and has no staging pool.
+extern "C" int runai_file_streamer_prepin(void * streamer, const char ** paths, unsigned num_paths,
+                                          size_t bytesize, RunaiFileStreamerDevice device)
+{
+    (void)bytesize;
+    (void)device;
+
+    if (streamer == nullptr || (num_paths != 0 && paths == nullptr))
+    {
+        return static_cast<int>(runai::llm::streamer::common::ResponseCode::InvalidParameterError);
+    }
+
+    return static_cast<int>(runai::llm::streamer::common::ResponseCode::Success);
+}
+
+extern "C" int runai_file_streamer_prepin_wait(void * streamer, unsigned timeout_ms)
+{
+    (void)timeout_ms;
+
+    if (streamer == nullptr)
+    {
+        return static_cast<int>(runai::llm::streamer::common::ResponseCode::InvalidParameterError);
+    }
+
+    return static_cast<int>(runai::llm::streamer::common::ResponseCode::Success);
+}
+
 extern "C" const char * runai_file_streamer_response_str(int response_code)
 {
     return 0;

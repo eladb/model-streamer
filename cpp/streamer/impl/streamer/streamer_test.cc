@@ -23,6 +23,8 @@
 #include <cstring>
 #include <cstdlib>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -2180,6 +2182,77 @@ TEST(Device, Concurrent_Submissions_To_Different_Devices)
 
     // The host submission is untouched by the failures beside it.
     EXPECT_EQ(std::memcmp(buffers[0].data(), data.data(), data.size()), 0);
+}
+
+// prepin_wait answers for the last prepin. One that returns before reaching a reader leaves nothing
+// to wait for, even while the prepin before it is still pinning.
+TEST(Prepin, A_Prepin_That_Returns_Early_Leaves_Nothing_To_Wait_For)
+{
+    utils::temp::Env prepin(std::string("RUNAI_STREAMER_PREPIN"), "1");
+    utils::temp::Env strategy(std::string("RUNAI_STREAMER_FS_STRATEGY"), std::string("io_uring_buffered,sync_buffered"));
+
+    utils::temp::Dir dir;
+    utils::temp::File file(dir.path, utils::random::string(), utils::random::buffer(8));
+
+    // A reader builds its engine with the prefill in hand, so holding the build keeps the prepin pinning.
+    std::mutex mutex;
+    std::condition_variable released;
+    bool release = false;
+
+    Streamer::Environment environment;
+    environment.availability = [](posix_io::Strategy) { return common::ResponseCode::Success; };
+    environment.mount = [](const std::string &) -> posix_io::MountCapability
+    {
+        return posix_io::MountCapability{ makedev(8, 1), false, "ext4" };
+    };
+    environment.engine = [&](posix_io::Strategy, const posix_io::AsyncIoConfig & config)
+        -> std::unique_ptr<posix_io::IoEngine>
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        released.wait(lock, [&]() { return release; });
+        return std::make_unique<posix_io::MockIoEngine>(config.depth);
+    };
+
+    Streamer streamer(Config(), std::move(environment));
+
+    // Declared after the streamer, so the build is let go before the streamer joins its readers.
+    struct Unblock
+    {
+        std::mutex & mutex;
+        std::condition_variable & released;
+        bool & release;
+
+        ~Unblock()
+        {
+            {
+                const std::lock_guard<std::mutex> guard(mutex);
+                release = true;
+            }
+            released.notify_all();
+        }
+    } unblock{ mutex, released, release };
+
+    const auto cuda = common::Device::cuda(0);
+    const auto pinning = [&]()
+    {
+        ASSERT_EQ(streamer.prepin({ file.path }, 0, cuda), common::ResponseCode::Success);
+        ASSERT_EQ(streamer.prepin_wait(1), common::ResponseCode::TimedOut) << "this prepin is still pinning";
+    };
+
+    pinning();
+    EXPECT_EQ(streamer.prepin({}, 0, cuda), common::ResponseCode::Success);
+    EXPECT_EQ(streamer.prepin_wait(1), common::ResponseCode::Success) << "after a prepin of no files";
+
+    pinning();
+    EXPECT_EQ(streamer.prepin({ file.path }, 0, common::Device::host()), common::ResponseCode::Success);
+    EXPECT_EQ(streamer.prepin_wait(1), common::ResponseCode::Success) << "after a prepin for the host";
+
+    pinning();
+    {
+        utils::temp::UnsetEnv off(std::string("RUNAI_STREAMER_PREPIN"));
+        EXPECT_EQ(streamer.prepin({ file.path }, 0, cuda), common::ResponseCode::Success);
+    }
+    EXPECT_EQ(streamer.prepin_wait(1), common::ResponseCode::Success) << "after a prepin with the flag off";
 }
 
 }; // namespace runai::llm::streamer::impl

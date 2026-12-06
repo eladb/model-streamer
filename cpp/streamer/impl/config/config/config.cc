@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <limits>
+#include <string>
 
 #include "posix_io/alignment/alignment.h"
 
@@ -140,6 +142,16 @@ unsigned Config::fs_workers_per_mount()
     }
 
     return each;
+}
+
+bool Config::prepin()
+{
+    return utils::getenv<std::string>("RUNAI_STREAMER_PREPIN", "") == "1";
+}
+
+unsigned Config::prepin_buffers()
+{
+    return utils::getenv_positive<unsigned>("RUNAI_STREAMER_PREPIN_BUFFERS", std::numeric_limits<unsigned>::max());
 }
 
 unsigned Config::to_concurrency(unsigned long value, const char * source)

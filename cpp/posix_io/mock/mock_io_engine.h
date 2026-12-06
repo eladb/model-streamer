@@ -8,9 +8,11 @@
 #include <cstddef>
 #include <deque>
 #include <map>
+#include <memory>
 #include <vector>
 
 #include "posix_io/io_engine/io_engine.h"
+#include "utils/event_fd/event_fd.h"
 
 namespace runai::llm::streamer::posix_io
 {
@@ -65,6 +67,10 @@ class MockIoEngine : public IoEngine
     // a test reaches the teardown path by simply completing nothing.
     common::ResponseCode wait_for_completions(Completion * out, unsigned max, unsigned & out_count,
                                       WaitMode mode, unsigned timeout_ms = 0) override;
+
+    // Readable exactly while a wait would hand over a completion: one is ready, or
+    // set_auto_complete_on_wait() would complete one. Made on the first call.
+    int completion_fd() override;
 
     void register_memory(char * base, size_t size) override;
     void unregister_memory(char * base) override;
@@ -173,8 +179,13 @@ class MockIoEngine : public IoEngine
  private:
     void ready(RequestId id, long res);
 
+    // Brings the completion_fd() descriptor in line with what a wait would return.
+    void signal_completions();
+
     const unsigned _depth;
     const Limits _limits;
+
+    std::unique_ptr<utils::EventFd> _completion_event;
 
     size_t _misaligned_direct_stages = 0;
 

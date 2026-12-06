@@ -5,9 +5,13 @@
 
 #include "device/cuda/cuda_device.h"
 
+#include <sys/mman.h>
 #include <unistd.h>
 
+#include <cerrno>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 #include "utils/env/env.h"
@@ -18,6 +22,15 @@ namespace runai::llm::streamer::device::cuda
 
 namespace
 {
+
+// The transparent huge page size where those are usual: x86-64, and arm64 with 4 KiB pages.
+constexpr size_t HugePage = 2ul << 20;
+
+#ifdef MADV_POPULATE_WRITE
+constexpr int PopulateWrite = MADV_POPULATE_WRITE;
+#else
+constexpr int PopulateWrite = 23;   // Linux 5.14; the headers this builds against may predate it
+#endif
 
 CUstream to_stream(StreamHandle stream)
 {
@@ -35,14 +48,27 @@ size_t page_size()
     return size > 0 ? static_cast<size_t>(size) : 4096;
 }
 
+int populate_write(void * start, size_t length)
+{
+    return ::madvise(start, length, PopulateWrite);
+}
+
 } // namespace
 
 PinnedMode pinned_mode()
 {
-    const std::string mode = utils::getenv<std::string>("RUNAI_STREAMER_PINNED_MEMORY_MODE", std::string("allocate"));
+    // The same test as Config::prepin, which this layer cannot reach.
+    const bool prepin = utils::getenv<std::string>("RUNAI_STREAMER_PREPIN", std::string()) == "1";
+
+    const std::string mode = utils::getenv<std::string>("RUNAI_STREAMER_PINNED_MEMORY_MODE",
+                                                        std::string(prepin ? "prefault" : "allocate"));
     if (mode == "register")
     {
         return PinnedMode::Register;
+    }
+    if (mode == "prefault")
+    {
+        return PinnedMode::Prefault;
     }
     if (mode != "allocate")
     {
@@ -51,11 +77,13 @@ PinnedMode pinned_mode()
     return PinnedMode::Allocate;
 }
 
-CudaDevice::CudaDevice(const CudaLib & lib, CUdevice device, CUcontext context, PinnedMode mode) :
+CudaDevice::CudaDevice(const CudaLib & lib, CUdevice device, CUcontext context, PinnedMode mode,
+                       Populate populate) :
     _lib(lib),
     _device(device),
     _context(context),
-    _pinned_mode(mode)
+    _pinned_mode(mode),
+    _populate(populate != nullptr ? populate : &populate_write)
 {
 }
 
@@ -93,7 +121,22 @@ common::ResponseCode CudaDevice::host_alloc(size_t bytesize, void ** ptr)
 {
     *ptr = nullptr;
 
-    if (_pinned_mode == PinnedMode::Allocate)
+    if (_pinned_mode == PinnedMode::Prefault && !_register_failed.load())
+    {
+        if (map_and_register(bytesize, ptr) == common::ResponseCode::Success)
+        {
+            return common::ResponseCode::Success;
+        }
+
+        // Not retried: each later buffer would fault in memory only to give it back.
+        if (!_register_failed.exchange(true))
+        {
+            LOG(WARNING) << "[RunAI Streamer] cannot register pinned host memory; allocating it with"
+                         << " cuMemHostAlloc instead";
+        }
+    }
+
+    if (_pinned_mode != PinnedMode::Register)
     {
         return _lib.report(_lib.cuMemHostAlloc(ptr, bytesize, 0), "cuMemHostAlloc", common::ResponseCode::DeviceOutOfMemory);
     }
@@ -124,6 +167,79 @@ common::ResponseCode CudaDevice::host_alloc(size_t bytesize, void ** ptr)
     return common::ResponseCode::Success;
 }
 
+common::ResponseCode CudaDevice::map_and_register(size_t bytesize, void ** ptr)
+{
+    const size_t page = page_size();
+    const size_t rounded = (bytesize + page - 1) / page * page;
+
+    // A huge page of slack, so the start can sit on a huge-page boundary; the slack is unmapped.
+    const size_t length = rounded + HugePage;
+    void * const mapped = ::mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapped == MAP_FAILED)
+    {
+        LOG(ERROR) << "[RunAI Streamer] failed to map " << length << " bytes of host memory to register";
+        return common::ResponseCode::DeviceOutOfMemory;
+    }
+
+    char * const base = static_cast<char *>(mapped);
+    char * const start = base + (HugePage - reinterpret_cast<uintptr_t>(base) % HugePage) % HugePage;
+    const size_t head = static_cast<size_t>(start - base);
+    if (head != 0)
+    {
+        ::munmap(base, head);
+    }
+    if (length - head - rounded != 0)
+    {
+        ::munmap(start + rounded, length - head - rounded);
+    }
+
+    // Advice: where transparent huge pages are off, the mapping stays on small pages.
+    ::madvise(start, rounded, MADV_HUGEPAGE);
+
+    if (_populate(start, rounded) != 0)
+    {
+        const int error = errno;
+        // EINVAL is a kernel without the advice; after any other failure a touch can get the process OOM-killed.
+        if (error != EINVAL)
+        {
+            LOG(WARNING) << "[RunAI Streamer] failed to fault in " << rounded << " bytes of host memory to register: "
+                         << std::strerror(error);
+            ::munmap(start, rounded);
+            return common::ResponseCode::DeviceOutOfMemory;
+        }
+
+        volatile char * const touch = start;
+        for (size_t offset = 0; offset < rounded; offset += page)
+        {
+            touch[offset] = 0;
+        }
+    }
+
+    // PORTABLE for the reason the Register mode gives.
+    const CUresult result = _lib.cuMemHostRegister(start, rounded, CU_MEMHOSTREGISTER_PORTABLE);
+    if (result != CUDA_SUCCESS)
+    {
+        ::munmap(start, rounded);
+        return _lib.report(result, "cuMemHostRegister", common::ResponseCode::DeviceOutOfMemory);
+    }
+
+    try
+    {
+        const std::lock_guard<std::mutex> guard(_mapped_mutex);
+        _mapped.emplace(start, rounded);
+    }
+    catch (...)
+    {
+        _lib.cuMemHostUnregister(start);
+        ::munmap(start, rounded);
+        LOG(ERROR) << "[RunAI Streamer] failed to record registered host memory";
+        return common::ResponseCode::DeviceOutOfMemory;
+    }
+
+    *ptr = start;
+    return common::ResponseCode::Success;
+}
+
 common::ResponseCode CudaDevice::host_free(void * ptr)
 {
     if (ptr == nullptr)
@@ -131,7 +247,28 @@ common::ResponseCode CudaDevice::host_free(void * ptr)
         return common::ResponseCode::Success;
     }
 
-    if (_pinned_mode == PinnedMode::Allocate)
+    if (_pinned_mode == PinnedMode::Prefault)
+    {
+        size_t length = 0;
+        {
+            const std::lock_guard<std::mutex> guard(_mapped_mutex);
+            const auto found = _mapped.find(ptr);
+            if (found != _mapped.end())
+            {
+                length = found->second;
+                _mapped.erase(found);
+            }
+        }
+
+        if (length != 0)
+        {
+            const common::ResponseCode code = _lib.report(_lib.cuMemHostUnregister(ptr), "cuMemHostUnregister", common::ResponseCode::DeviceDriverError);
+            ::munmap(ptr, length);
+            return code;
+        }
+    }
+
+    if (_pinned_mode != PinnedMode::Register)
     {
         return _lib.report(_lib.cuMemFreeHost(ptr), "cuMemFreeHost", common::ResponseCode::DeviceDriverError);
     }

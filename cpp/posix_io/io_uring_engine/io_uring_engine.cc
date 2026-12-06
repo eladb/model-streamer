@@ -117,6 +117,11 @@ SubmitStats IoUringEngine::submit_stats() const
     return _submit_stats;
 }
 
+int IoUringEngine::completion_fd()
+{
+    return _ring.ring_fd;
+}
+
 IoUringEngine::~IoUringEngine()
 {
     // What submitting cost, logged once, in the same shape libaio uses so the two can be read side

@@ -24,6 +24,8 @@ runai_cc_test(
     name = "streamer_test",
     srcs = ["streamer_test.cc"],
     deps = [":streamer",
+            "//posix_io/mock",
+            "//streamer/impl/streamer",
             "//utils/random",
             "//utils/temp/file",
             "//utils/temp/env",

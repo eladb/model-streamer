@@ -226,6 +226,43 @@ int runai_file_streamer_fs_readers_per_mount(
     unsigned *    out_readers
 );
 
+// Starts pinning the staging buffers that later submissions reading `paths` into `device` will use,
+// and returns without waiting. Reads nothing and owes no response.
+//
+// OPT IN: unless RUNAI_STREAMER_PREPIN=1 it checks its arguments and does nothing else. It also
+// does nothing for a CPU destination or for object-storage URIs, neither of which is staged.
+//
+// Each asynchronous reader for these files builds its engine and pins, on a thread of its own, at
+// most RUNAI_STREAMER_PREPIN_BUFFERS buffers and no more than its queue depth would use on demand;
+// it pins the rest on demand. Call it after RUNAI_STREAMER_PROCESS_GROUP_SIZE is set, since that
+// divides the depth, and after runai_file_streamer_set_fs_strategy, since it settles the filesystem
+// strategy as a first submission does.
+//
+// bytesize  an upper bound on what the coming submissions read from these files; 0 means no bound.
+//
+// ret is Success, InvalidParameterError for a null streamer or null paths with num_paths above zero,
+// InvalidDevice or UnsupportedDeviceType as runai_file_streamer_request answers them, or the code the
+// filesystem strategy failed to resolve with.
+int runai_file_streamer_prepin(
+    void *                  streamer,
+    const char **           paths,
+    unsigned                num_paths,
+    size_t                  bytesize,
+    RunaiFileStreamerDevice device
+);
+
+// Wait until the readers the last runai_file_streamer_prepin reached have finished pinning, for at
+// most timeout_ms (0 waits without a bound). It may be called from another thread than the one that
+// submits and reads responses, but not after runai_file_streamer_end.
+//
+// ret is Success once nothing that prepin asked for is still pinning - at once when it asked for
+// nothing, or when no prepin was made - TimedOut when timeout_ms elapses first, or
+// InvalidParameterError for a null streamer.
+int runai_file_streamer_prepin_wait(
+    void *   streamer,
+    unsigned timeout_ms
+);
+
 // List files at the given object storage prefix.
 //
 // streamer is a handle from runai_file_streamer_start; listing reuses its object-storage clients, backend handle and

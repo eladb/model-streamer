@@ -11,6 +11,7 @@ from runai_model_streamer.libstreamer import (
 from typing import Callable, Dict, List, Optional, Tuple
 import ctypes
 import logging
+import os
 
 log = logging.getLogger(__name__)
 
@@ -294,6 +295,61 @@ def runai_fs_readers_per_mount(streamer, paths: List[str]) -> int:
             "the streamer reported 0 readers per mount, which cannot size a ring")
 
     return readers.value
+
+
+def prepin_enabled() -> bool:
+    """RUNAI_STREAMER_PREPIN=1, the same spelling the library accepts."""
+    return os.environ.get("RUNAI_STREAMER_PREPIN") == "1"
+
+
+def runai_prepin(streamer, paths: List[str], bytesize: int, device_type: int, device_id: int = 0) -> bool:
+    """Has the library start pinning the staging buffers that reads of `paths` into the device will go
+    through (runai_file_streamer_prepin), and returns without waiting for the pins.
+
+    `bytesize` bounds what the coming reads of `paths` will fetch, so a small model does not pin a
+    whole window; 0 means no bound.
+
+    True if the library took the request. A library that predates the call, a value that does not
+    fit the C types, or a code the library returns is logged and answered False, never raised: the
+    reads that follow do their own pinning, and report their own failures, as they do without this."""
+    if dll.fn_runai_prepin is None:
+        log.debug("[RunAI Streamer] prepin skipped: %s has no runai_file_streamer_prepin", dll.lib._name)
+        return False
+
+    try:
+        RunaiFileStreamerDeviceType(device_type)
+    except ValueError:
+        log.debug("[RunAI Streamer] prepin skipped: device type %s is not one the library serves", device_type)
+        return False
+    if not (0 <= device_id < INT32_LIMIT) or not (0 <= bytesize < UINT64_LIMIT):
+        log.debug("[RunAI Streamer] prepin skipped: device %s or bytesize %s does not fit", device_id, bytesize)
+        return False
+
+    array = (ctypes.c_char_p * len(paths))(*[p.encode("utf-8") for p in paths])
+    error_code = dll.fn_runai_prepin(streamer, array, len(paths), ctypes.c_size_t(bytesize),
+                                     RunaiFileStreamerDevice(device_type, device_id))
+    if error_code != SUCCESS_ERROR_CODE:
+        log.debug("[RunAI Streamer] prepin not started: %s", runai_response_str(error_code))
+        return False
+    return True
+
+
+def runai_prepin_wait(streamer, timeout_ms: int) -> Optional[bool]:
+    """Waits up to timeout_ms for the pins the last runai_prepin started to finish
+    (runai_file_streamer_prepin_wait). Safe from a thread other than the one reading responses, but
+    only while the streamer is alive.
+
+    True once they are done, False if the time ran out, and None where the library cannot say: one
+    that predates the call, or a code other than the two it answers."""
+    if dll.fn_runai_prepin_wait is None:
+        return None
+    error_code = dll.fn_runai_prepin_wait(streamer, ctypes.c_uint(max(1, min(int(timeout_ms), UINT32_LIMIT - 1))))
+    if error_code == SUCCESS_ERROR_CODE:
+        return True
+    if error_code == TIMED_OUT_ERROR_CODE:
+        return False
+    log.debug("[RunAI Streamer] prepin wait failed: %s", runai_response_str(error_code))
+    return None
 
 
 def runai_probe_direct_block_size(streamer, paths: List[str]) -> int:

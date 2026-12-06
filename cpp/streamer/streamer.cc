@@ -398,6 +398,88 @@ int runai_file_streamer_fs_readers_per_mount(
     return static_cast<int>(common::ResponseCode::UnknownError);
 }
 
+int runai_file_streamer_prepin(
+    void *                  streamer,
+    const char **           paths,
+    unsigned                num_paths,
+    size_t                  bytesize,
+    RunaiFileStreamerDevice device)
+{
+    try
+    {
+        auto s = static_cast<impl::Streamer *>(streamer);
+        if (s == nullptr)
+        {
+            return static_cast<int>(common::ResponseCode::InvalidParameterError);
+        }
+
+        // Before any refusal: a refused prepin asks for nothing, so the wait must not answer for the one before it.
+        s->forget_prepin();
+
+        if (num_paths != 0 && paths == nullptr)
+        {
+            return static_cast<int>(common::ResponseCode::InvalidParameterError);
+        }
+
+        if (device.type == RUNAI_FILE_STREAMER_DEVICE_CUDA && device.id < 0)
+        {
+            return static_cast<int>(common::ResponseCode::InvalidDevice);
+        }
+
+        if (device.type != RUNAI_FILE_STREAMER_DEVICE_CPU &&
+            device.type != RUNAI_FILE_STREAMER_DEVICE_CUDA)
+        {
+            return static_cast<int>(common::ResponseCode::UnsupportedDeviceType);
+        }
+
+        std::vector<std::string> list;
+        list.reserve(num_paths);
+        for (unsigned i = 0; i < num_paths; ++i)
+        {
+            if (paths[i] != nullptr)
+            {
+                list.emplace_back(paths[i]);
+            }
+        }
+
+        common::Device destination;
+        destination.type = static_cast<common::DeviceType>(device.type);
+        destination.id = static_cast<unsigned>(device.id);
+
+        return static_cast<int>(s->prepin(list, bytesize, destination));
+    }
+    catch (const common::Exception & e)
+    {
+        return static_cast<int>(e.error());
+    }
+    catch (...)
+    {
+    }
+    return static_cast<int>(common::ResponseCode::UnknownError);
+}
+
+int runai_file_streamer_prepin_wait(void * streamer, unsigned timeout_ms)
+{
+    try
+    {
+        auto s = static_cast<impl::Streamer *>(streamer);
+        if (s == nullptr)
+        {
+            return static_cast<int>(common::ResponseCode::InvalidParameterError);
+        }
+
+        return static_cast<int>(s->prepin_wait(timeout_ms));
+    }
+    catch (const common::Exception & e)
+    {
+        return static_cast<int>(e.error());
+    }
+    catch (...)
+    {
+    }
+    return static_cast<int>(common::ResponseCode::UnknownError);
+}
+
 const char * runai_file_streamer_response_str(int response_code)
 {
     try

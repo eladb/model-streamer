@@ -153,6 +153,7 @@ common::ResponseCode MockIoEngine::flush(unsigned & out_issued, bool & out_defer
         ++out_issued;
     }
 
+    signal_completions();
     return common::ResponseCode::Success;
 }
 
@@ -183,7 +184,33 @@ common::ResponseCode MockIoEngine::wait_for_completions(Completion * out, unsign
         ++out_count;
     }
 
+    signal_completions();
     return common::ResponseCode::Success;
+}
+
+int MockIoEngine::completion_fd()
+{
+    if (_completion_event == nullptr)
+    {
+        _completion_event = std::make_unique<utils::EventFd>();
+    }
+
+    signal_completions();
+    return _completion_event->fd();
+}
+
+void MockIoEngine::signal_completions()
+{
+    if (_completion_event == nullptr)
+    {
+        return;
+    }
+
+    _completion_event->drain();
+    if (!_ready.empty() || (_auto_complete_on_wait > 0 && !_in_flight.empty()))
+    {
+        _completion_event->signal();
+    }
 }
 
 void MockIoEngine::register_memory(char * base, size_t size)
@@ -236,6 +263,7 @@ const std::vector<MockIoEngine::Request> & MockIoEngine::history() const
 void MockIoEngine::set_auto_complete_on_wait(unsigned per_wait)
 {
     _auto_complete_on_wait = per_wait;
+    signal_completions();
 }
 
 void MockIoEngine::set_flush_limit(unsigned n)
@@ -359,6 +387,7 @@ void MockIoEngine::ready(RequestId id, long res)
 
     _ready.push_back(Completion{ id, res });
     _live.erase(it);
+    signal_completions();
 }
 
 }; // namespace runai::llm::streamer::posix_io

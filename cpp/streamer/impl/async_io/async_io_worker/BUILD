@@ -23,6 +23,7 @@ runai_cc_auto_library(
         "//streamer/impl/batch",
         "//streamer/impl/workload",
         "//utils/capacity_worker",
+        "//utils/event_fd",
         "//utils/fd",
         "//utils/logging",
     ],

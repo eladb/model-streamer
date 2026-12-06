@@ -49,9 +49,25 @@ common::ResponseCode MockDevice::memory_info(size_t & free_bytes, size_t & total
 
 common::ResponseCode MockDevice::host_alloc(size_t bytesize, void ** ptr)
 {
+    {
+        std::unique_lock<std::mutex> lock(_alloc_hold_mutex);
+        if (_allocs_held && _allocs_let_through > 0)
+        {
+            --_allocs_let_through;
+        }
+        else
+        {
+            ++host_allocs_held;
+            _alloc_hold.wait(lock, [this]() { return !_allocs_held; });
+            --host_allocs_held;
+        }
+    }
+
     const std::lock_guard<std::mutex> guard(_mutex);
     ++host_allocs;
     host_alloc_sizes.push_back(bytesize);
+    host_alloc_threads.push_back(std::this_thread::get_id());
+    host_alloc_times.push_back(std::chrono::steady_clock::now());
 
     if (throw_host_alloc_at != 0 && host_allocs == throw_host_alloc_at)
     {
@@ -71,6 +87,13 @@ common::ResponseCode MockDevice::host_alloc(size_t bytesize, void ** ptr)
     }
 
     live_host.push_back(*ptr);
+    _live_bytes[*ptr] = bytesize;
+
+    const size_t live = live_host_bytes += bytesize;
+    if (live > peak_host_bytes)
+    {
+        peak_host_bytes = live;
+    }
     return common::ResponseCode::Success;
 }
 
@@ -85,8 +108,33 @@ common::ResponseCode MockDevice::host_free(void * ptr)
         return common::ResponseCode::InvalidParameterError;
     }
     live_host.erase(it);
+
+    const auto bytes = _live_bytes.find(ptr);
+    if (bytes != _live_bytes.end())
+    {
+        live_host_bytes -= bytes->second;
+        _live_bytes.erase(bytes);
+    }
+
     std::free(ptr);
     return common::ResponseCode::Success;
+}
+
+void MockDevice::hold_host_allocs(unsigned after)
+{
+    const std::lock_guard<std::mutex> guard(_alloc_hold_mutex);
+    _allocs_held = true;
+    _allocs_let_through = after;
+}
+
+void MockDevice::release_host_allocs()
+{
+    {
+        const std::lock_guard<std::mutex> guard(_alloc_hold_mutex);
+        _allocs_held = false;
+    }
+
+    _alloc_hold.notify_all();
 }
 
 common::ResponseCode MockDevice::device_alloc(size_t bytesize, void ** ptr)

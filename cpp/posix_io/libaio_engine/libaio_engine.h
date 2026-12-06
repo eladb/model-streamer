@@ -9,9 +9,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "posix_io/io_engine/io_engine.h"
+#include "utils/event_fd/event_fd.h"
 
 namespace runai::llm::streamer::posix_io
 {
@@ -81,6 +83,10 @@ class LibaioEngine : public IoEngine
     common::ResponseCode wait_for_completions(Completion * out, unsigned max, unsigned & out_count,
                                       WaitMode mode, unsigned timeout_ms = 0) override;
 
+    // An eventfd, made on the first call, that every read submitted from then on signals as it
+    // completes. -1 while a read submitted before it is still in flight.
+    int completion_fd() override;
+
     // For tests, and for the line logged when this engine is destroyed. Not carried up to
     // AsyncIoStats yet: that path is built once for every worker counter (plan S8b).
     SubmitStats submit_stats() const override;
@@ -131,6 +137,12 @@ class LibaioEngine : public IoEngine
     // Handed out before anything is reaped. Otherwise a blocking wait with nothing in flight would sit
     // for its whole timeout while a completion was already waiting here.
     std::vector<Completion> _submit_failures;
+
+    // See completion_fd(). Signalled for a refused read as well, which no kernel event reports.
+    std::unique_ptr<utils::EventFd> _completion_event;
+
+    // Reads in flight that were submitted before _completion_event existed, so never signal it.
+    unsigned _unsignalled = 0;
 
     SubmitStats _submit_stats;
 

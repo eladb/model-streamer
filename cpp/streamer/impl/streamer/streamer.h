@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -85,7 +86,27 @@ struct Streamer
     // The response carries the submission_id.
     common::Response response(unsigned timeout_ms, bool & submission_done);
 
- 
+    // With RUNAI_STREAMER_PREPIN=1, has every asynchronous reader that would serve `paths` for
+    // `device` build its engine and start pinning its staging buffers, and returns without waiting.
+    // Otherwise, and for a destination that is not staged, it does nothing. Reads nothing and owes
+    // no response.
+    //
+    // `bytesize` bounds what the coming submissions read from `paths`; each reader pins no more
+    // buffers than its share of that needs. 0 means no bound below the reader's ceiling.
+    //
+    // Resolves the filesystem strategy, as the first submission would.
+    common::ResponseCode prepin(const std::vector<std::string> & paths, size_t bytesize, common::Device device);
+
+    // Leaves prepin_wait() nothing to wait for until the next prepin, for a prepin refused before it
+    // reached prepin().
+    void forget_prepin();
+
+    // Waits until every reader the last prepin reached has finished pinning, at most timeout_ms
+    // (0 = indefinitely). Success at once when no prepin is pinning; TimedOut on expiry.
+    //
+    // MAY RUN ON ANOTHER THREAD than the one submitting, and touches nothing that thread does.
+    common::ResponseCode prepin_wait(unsigned timeout_ms);
+
     // Set the filesystem strategy candidates. Set-once, and rejected once resolution has happened -
     common::ResponseCode set_fs_strategy(const std::string & candidates);
 
@@ -244,6 +265,23 @@ struct Streamer
 
     // per-submission bookkeeping (id allocation + completion + throughput); owns its own mutex
     SubmissionsMgr _submissions;
+
+    // Shared with the token each reader holds, so it outlives this streamer while a reader does.
+    class PrepinProgress
+    {
+     public:
+        void finish();
+        bool wait(unsigned timeout_ms);
+
+     private:
+        std::mutex _mutex;
+        std::condition_variable _ended;
+        bool _done = false;
+    };
+
+    // The last prepin's progress, under a lock of its own because prepin_wait may run on another thread.
+    std::mutex _prepin_mutex;
+    std::shared_ptr<PrepinProgress> _prepin;
 };
 
 }; // namespace runai::llm::streamer::impl

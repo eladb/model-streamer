@@ -9,6 +9,7 @@
 #include <mutex>
 #include <utility>
 
+#include "utils/event_fd/event_fd.h"
 #include "utils/logging/logging.h"
 #include "utils/semaphore/semaphore.h"
 
@@ -26,9 +27,31 @@ struct Deque
             ASSERT(!_stopped) << "Pushing a message to an already stopped queue";
 
             _deque.push_back(std::move(message));
+
+            if (_armed != nullptr)
+            {
+                _armed->signal();
+                _armed = nullptr;
+            }
         }
 
         _sem.post(); // notify about the new message
+    }
+
+    // For a consumer that polls other descriptors as well: true, and the next push() signals `event`;
+    // false, arming nothing, when a message is already queued or the deque is stopped. Signalled under
+    // the lock, so a pusher is done with `event` before the message can be popped.
+    bool arm(EventFd & event)
+    {
+        const auto lock = std::unique_lock<std::mutex>(_mutex);
+
+        if (_stopped || !_deque.empty())
+        {
+            return false;
+        }
+
+        _armed = &event;
+        return true;
     }
 
     bool pop(/* out */ Message & message)
@@ -101,7 +124,8 @@ struct Deque
     Semaphore _sem = 0; // no messages are available
     std::deque<Message> _deque;
     bool _stopped = false;
-    mutable std::mutex _mutex; // guarding `_deque` and `_stopped`
+    EventFd * _armed = nullptr;
+    mutable std::mutex _mutex; // guarding `_deque`, `_stopped` and `_armed`
 };
 
 } // namespace runai::llm::streamer::utils

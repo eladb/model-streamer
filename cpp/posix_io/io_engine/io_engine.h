@@ -263,6 +263,11 @@ class IoEngine
     virtual common::ResponseCode wait_for_completions(Completion * out, unsigned max, unsigned & out_count,
                                               WaitMode mode, unsigned timeout_ms = 0) = 0;
 
+    // For a caller with something else to wait on as well: a descriptor that polls readable once a
+    // read completes that no wait since this call has returned. Ask before that wait, then poll it.
+    // Owned by the engine; -1 where it has none, or none that covers every read in flight.
+    virtual int completion_fd() { return -1; }
+
     // NO CANCELLATION, deliberately - there is no cancel_all() here.
     //
     // A response promises that nothing will write to that range's destination again. An issued read
