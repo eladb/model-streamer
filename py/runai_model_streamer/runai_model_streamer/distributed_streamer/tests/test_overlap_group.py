@@ -359,9 +359,10 @@ class TestTheGroupBuilder(unittest.TestCase):
         self.events = []
         self.threads = []
         self.group = MagicMock(name="distribution_group")
-        cache = patch.object(module, "_group_cache", {})
-        cache.start()
-        self.addCleanup(cache.stop)
+        for name in ("_group_cache", "_abandoned_builds"):
+            patcher = patch.object(module, name, {} if name == "_group_cache" else [])
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def create_group(self, hold=None):
         test = self
@@ -428,6 +429,7 @@ class TestTheGroupBuilder(unittest.TestCase):
             builder = _GroupBuilder(builder_params("nccl"), torch.device("cpu"))
             builder.abandon()
             self.assertFalse(builder.done())
+            self.assertEqual(module._abandoned_builds, [builder], "the next load waits for it")
             hold.set()
             builder.wait()
         destroy.assert_not_called()
@@ -441,6 +443,7 @@ class TestTheGroupBuilder(unittest.TestCase):
             builder.wait()
             builder.abandon()
         release.assert_called_once_with(poisoned=True)
+        self.assertEqual(module._abandoned_builds, [], "nothing is left to wait for")
 
     def test_abandon_returns_only_once_the_wait_has(self):
         """The wait asks the library, whose handle the context's exit ends right after."""
@@ -499,6 +502,77 @@ class TestTheExitTakesTheBuild(unittest.TestCase):
         streamer.__exit__(RuntimeError, RuntimeError("load failed"), None)
         builder.abandon.assert_called_once_with()
         builder.adopt.assert_not_called()
+
+
+class TestTheNextLoadWaitsForAnAbandonedBuild(unittest.TestCase):
+    """A failed load can leave its group build running. Every rank must create its groups in the same
+    order, so the next load runs its first collective only once that build has ended."""
+
+    def setUp(self):
+        self.events = []
+        self.hold = threading.Event()
+
+        def create_group(streamer, params):
+            self.hold.wait(10)
+            self.events.append("the abandoned build created its group")
+            streamer.distribution_group = MagicMock(name="abandoned_group")
+            return streamer.distribution_group
+
+        for target, name, value in ((module, "_group_cache", {}), (module, "_abandoned_builds", []),
+                                    (_distributedStreamer, "create_group", create_group),
+                                    (_distributedStreamerParams, "discover_local_ranks",
+                                     lambda params: self.events.append("the next load discovered its ranks"))):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def abandoned_build(self):
+        build = _GroupBuilder(builder_params("gloo"), torch.device("cpu"))
+        build.abandon()
+        # Cleanups run last first: the hold is let go before the build is waited for.
+        self.addCleanup(build.wait)
+        self.addCleanup(self.hold.set)
+        return build
+
+    def assert_waits_for_the_build(self, load):
+        build = self.abandoned_build()
+        loading = threading.Thread(target=load)
+        loading.start()
+        loading.join(0.2)
+        self.assertTrue(loading.is_alive(), "the next load waits for the build")
+        self.hold.set()
+        loading.join(10)
+        self.assertFalse(loading.is_alive())
+        self.assertTrue(build.done())
+        self.assertEqual(module._abandoned_builds, [])
+
+    def test_the_next_load_discovers_its_ranks_once_the_build_has_ended(self):
+        self.assert_waits_for_the_build(lambda: _distributedStreamerParams().set_layout(True))
+        self.assertEqual(self.events, ["the abandoned build created its group",
+                                       "the next load discovered its ranks"])
+
+    @patch.dict(os.environ, {OVERLAP: "1"})
+    def test_the_next_build_starts_once_the_abandoned_one_has_ended(self):
+        streamer = DistributedStreamer()
+        streamer.distribution_backend_for = MagicMock(return_value="gloo")
+        with patch.object(module, "_GroupBuilder",
+                          side_effect=lambda *args: self.events.append("the next build started")):
+            self.assert_waits_for_the_build(lambda: streamer.start_group("cpu"))
+        self.assertEqual(self.events, ["the abandoned build created its group",
+                                       "the next load discovered its ranks", "the next build started"])
+
+    def test_a_load_without_discovery_runs_no_collective_and_does_not_wait(self):
+        build = self.abandoned_build()
+        _distributedStreamerParams().set_layout(False)
+        self.assertFalse(build.done())
+
+    def test_once_distribution_is_lost_nothing_waits(self):
+        build = self.abandoned_build()
+        with patch.object(module, "_distribution_is_lost", return_value=True):
+            _distributedStreamerParams().set_layout(True)
+        self.assertFalse(build.done())
+        self.assertEqual(module._abandoned_builds, [build], "a new job still waits for it")
+        self.assertEqual(self.events, ["the next load discovered its ranks"])
 
 
 class TestStartGroup(unittest.TestCase):

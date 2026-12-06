@@ -367,6 +367,24 @@ def _retire(entry: Any) -> None:
     _group_cache.setdefault(("retired",), []).append(entry)
 
 
+# Group builds that loads gave up while they still ran (_GroupBuilder.abandon). Every rank must create
+# its groups in the same order, so a later load waits for them before its first collective.
+_abandoned_builds: List[_GroupBuilder] = []
+
+
+def _wait_for_abandoned_builds() -> None:
+    """Waits for the group builds earlier loads gave up while they ran. Not once distribution is lost:
+    a load runs no collective then, and would only wait out a build stuck on a lost peer."""
+    if _distribution_is_lost():
+        return
+    while _abandoned_builds:
+        if not _abandoned_builds[0].done():
+            logger.info("[RunAI Streamer][Distributed] waiting for the group build of an earlier load "
+                        "that failed, so every rank creates its groups in the same order")
+            _abandoned_builds[0].wait()
+        _abandoned_builds.pop(0)
+
+
 def write_metadata_rows(metadata: torch.Tensor, ranges: List[SlotRange]) -> None:
     """Describe a filled slot for the ranks that will receive it.
 
@@ -1147,6 +1165,8 @@ class _distributedStreamerParams:
         """What set_params sets that does not depend on the request: the timeout and the ranks."""
         self.broadcast_timeout = self.get_broadcast_timeout()
         if discover_ranks:
+            # Every collective of a load comes after its discovery.
+            _wait_for_abandoned_builds()
             self.discover_local_ranks()
         else:
             self.set_rank_without_discovery()
@@ -1246,7 +1266,7 @@ class _distributedStreamer:
         builder, self.builder = self.builder, None
         if builder is not None:
             # Taken even by a load that streamed plainly, so the barrier below meets the peers that
-            # did not. A build still running on the way out of a failure is not waited for.
+            # did not. A build still running on the way out of a failure is waited for by the next load instead.
             if exc_type is None or builder.done():
                 try:
                     builder.adopt(self)
@@ -2516,11 +2536,13 @@ class _GroupBuilder:
             raise self._error
 
     def abandon(self) -> None:
-        """Gives the group up without waiting for the build, which retires it when it ends."""
+        """Gives the group up without waiting for the build, which retires it when it ends. The next
+        load waits for a build that is still running (_wait_for_abandoned_builds)."""
         self._waited.wait()
         with self._lock:
             if not self._finished:
                 self._abandoned = True
+                _abandoned_builds.append(self)
                 return
         if self._streamer.distribution_group is not None:
             self._streamer.release_group(poisoned=True)

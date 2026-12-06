@@ -697,7 +697,10 @@ for that buffer.
 
 If the group cannot be created, the rank waits for the reads it started and streams the rest of
 the load without distribution, leaving out the tensors it already handed over. Without this
-setting a rank that cannot create the group streams the whole load without distribution.
+setting a rank that cannot create the group streams the whole load without distribution. A load
+that fails while its group is still being built leaves the build running, and the next load of the
+process waits for that build to end before it runs any collective, so that every rank creates its
+groups in the same order.
 
 #### Values accepted
 
