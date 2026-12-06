@@ -165,8 +165,9 @@ between buffers, so the process's other CUDA calls are not held up behind the wh
 It also changes how every staging buffer is pinned, including those pinned on demand. Each is
 mapped on a huge-page boundary, faulted in, and then registered with the CUDA driver (`cuMemHostRegister`),
 rather than allocated by the driver (`cuMemHostAlloc`). The driver call then only pins pages that
-already exist, so other CUDA calls of the process wait less behind it. If a registration fails,
-that buffer and every later one are allocated by the driver as without this setting.
+already exist, so other CUDA calls of the process wait less behind it. If a buffer cannot be
+faulted in, for instance for lack of memory, or cannot be registered, that buffer and every later
+one are allocated by the driver as without this setting.
 `RUNAI_STREAMER_PINNED_MEMORY_MODE=allocate` keeps the driver allocation.
 
 Each reader pins its whole window this way, at most

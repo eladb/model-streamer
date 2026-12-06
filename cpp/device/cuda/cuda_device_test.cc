@@ -11,8 +11,10 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -151,6 +153,37 @@ CudaLib stub_lib()
 
 CUcontext the_context = reinterpret_cast<CUcontext>(0xC0FFEE);
 
+// A fault-in that fails with `error`, recording the range it was given.
+struct Populated
+{
+    static inline int      error = 0;
+    static inline unsigned calls = 0;
+    static inline void *   start = nullptr;
+    static inline size_t   length = 0;
+
+    static void reset(int failing_with)
+    {
+        error = failing_with;
+        calls = 0;
+        start = nullptr;
+        length = 0;
+    }
+};
+
+int failing_populate(void * start, size_t length)
+{
+    ++Populated::calls;
+    Populated::start = start;
+    Populated::length = length;
+    // Read-only after any failure but EINVAL, so touching the range kills the test.
+    if (Populated::error != EINVAL)
+    {
+        ::mprotect(start, length, PROT_READ);
+    }
+    errno = Populated::error;
+    return -1;
+}
+
 class CudaDeviceTest : public ::testing::Test
 {
  protected:
@@ -276,6 +309,60 @@ TEST_F(CudaDeviceTest, Prefault_Mode_Allocates_Once_A_Registration_Fails)
     EXPECT_EQ(device.host_free(registered), common::ResponseCode::Success);
     EXPECT_EQ(Recorded::unregister_calls, 1u);
     EXPECT_EQ(Recorded::free_host_calls, 2u);
+}
+
+// A kernel without MADV_POPULATE_WRITE answers EINVAL, and the pages are then touched in instead.
+TEST_F(CudaDeviceTest, Prefault_Mode_Touches_The_Pages_In_Where_The_Kernel_Lacks_The_Advice)
+{
+    Populated::reset(EINVAL);
+    CudaDevice device(_lib, 0, the_context, PinnedMode::Prefault, &failing_populate);
+
+    void * ptr = nullptr;
+    ASSERT_EQ(device.host_alloc(1ul << 20, &ptr), common::ResponseCode::Success);
+    EXPECT_EQ(Populated::calls, 1u);
+    EXPECT_EQ(Recorded::registered_ptr, ptr);
+    EXPECT_TRUE(Recorded::resident_at_register);
+    EXPECT_EQ(Recorded::requested_bytes, 0u);       // cuMemHostAlloc was not asked
+
+    ASSERT_EQ(device.host_free(ptr), common::ResponseCode::Success);
+    EXPECT_EQ(Recorded::unregister_calls, 1u);
+}
+
+// Any other failure, ENOMEM above all, gives the mapping back without touching it and allocates
+// instead, and later buffers go straight to the allocation.
+TEST_F(CudaDeviceTest, Prefault_Mode_Allocates_Instead_Of_Touching_Memory_It_Could_Not_Fault_In)
+{
+    const size_t page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+
+    for (const int error : { ENOMEM, EAGAIN, EFAULT })
+    {
+        SCOPED_TRACE(std::strerror(error));
+        Recorded::reset();
+        Populated::reset(error);
+        CudaDevice device(_lib, 0, the_context, PinnedMode::Prefault, &failing_populate);
+
+        // One page, which malloc serves from its heap, so the allocation cannot be mapped where the range was.
+        void * first = nullptr;
+        ASSERT_EQ(device.host_alloc(page, &first), common::ResponseCode::Success);
+        ASSERT_NE(first, nullptr);
+        ASSERT_EQ(Populated::calls, 1u);
+        EXPECT_EQ(Recorded::register_calls, 0u);
+        EXPECT_EQ(Recorded::requested_bytes, page);
+
+        unsigned char state = 0;
+        EXPECT_NE(::mincore(Populated::start, Populated::length, &state), 0) << "the range is unmapped";
+        EXPECT_EQ(errno, ENOMEM);
+
+        void * second = nullptr;
+        ASSERT_EQ(device.host_alloc(2 * page, &second), common::ResponseCode::Success);
+        EXPECT_EQ(Populated::calls, 1u);
+        EXPECT_EQ(Recorded::requested_bytes, 2 * page);
+
+        EXPECT_EQ(device.host_free(first), common::ResponseCode::Success);
+        EXPECT_EQ(device.host_free(second), common::ResponseCode::Success);
+        EXPECT_EQ(Recorded::free_host_calls, 2u);
+        EXPECT_EQ(Recorded::unregister_calls, 0u);
+    }
 }
 
 TEST_F(CudaDeviceTest, Streams_Do_Not_Synchronise_With_The_Callers_Default_Stream)

@@ -35,11 +35,16 @@ enum class PinnedMode
 
 PinnedMode pinned_mode();
 
+// Prefault's fault-in of a range for writing, answering as madvise(MADV_POPULATE_WRITE) does; null
+// is that call.
+using Populate = int (*)(void * start, size_t length);
+
 // One device and its retained primary context.
 class CudaDevice : public Device
 {
  public:
-    CudaDevice(const CudaLib & lib, CUdevice device, CUcontext context, PinnedMode mode);
+    CudaDevice(const CudaLib & lib, CUdevice device, CUcontext context, PinnedMode mode,
+               Populate populate = nullptr);
     ~CudaDevice() override;
 
     common::ResponseCode bind_thread() override;
@@ -77,6 +82,7 @@ class CudaDevice : public Device
     const CUdevice   _device;
     const CUcontext  _context;
     const PinnedMode _pinned_mode;
+    const Populate   _populate;
 
     // Each registered mapping and its length, which unmapping it needs. A pointer not in here came
     // from cuMemHostAlloc.

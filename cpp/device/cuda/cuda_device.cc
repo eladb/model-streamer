@@ -8,8 +8,10 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 #include "utils/env/env.h"
@@ -46,6 +48,11 @@ size_t page_size()
     return size > 0 ? static_cast<size_t>(size) : 4096;
 }
 
+int populate_write(void * start, size_t length)
+{
+    return ::madvise(start, length, PopulateWrite);
+}
+
 } // namespace
 
 PinnedMode pinned_mode()
@@ -70,11 +77,13 @@ PinnedMode pinned_mode()
     return PinnedMode::Allocate;
 }
 
-CudaDevice::CudaDevice(const CudaLib & lib, CUdevice device, CUcontext context, PinnedMode mode) :
+CudaDevice::CudaDevice(const CudaLib & lib, CUdevice device, CUcontext context, PinnedMode mode,
+                       Populate populate) :
     _lib(lib),
     _device(device),
     _context(context),
-    _pinned_mode(mode)
+    _pinned_mode(mode),
+    _populate(populate != nullptr ? populate : &populate_write)
 {
 }
 
@@ -187,8 +196,18 @@ common::ResponseCode CudaDevice::map_and_register(size_t bytesize, void ** ptr)
     // Advice: where transparent huge pages are off, the mapping stays on small pages.
     ::madvise(start, rounded, MADV_HUGEPAGE);
 
-    if (::madvise(start, rounded, PopulateWrite) != 0)
+    if (_populate(start, rounded) != 0)
     {
+        const int error = errno;
+        // EINVAL is a kernel without the advice; after any other failure a touch can get the process OOM-killed.
+        if (error != EINVAL)
+        {
+            LOG(WARNING) << "[RunAI Streamer] failed to fault in " << rounded << " bytes of host memory to register: "
+                         << std::strerror(error);
+            ::munmap(start, rounded);
+            return common::ResponseCode::DeviceOutOfMemory;
+        }
+
         volatile char * const touch = start;
         for (size_t offset = 0; offset < rounded; offset += page)
         {
