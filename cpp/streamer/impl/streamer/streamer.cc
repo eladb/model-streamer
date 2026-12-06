@@ -553,10 +553,7 @@ common::ResponseCode Streamer::async_request(
 
 common::ResponseCode Streamer::prepin(const std::vector<std::string> & paths, size_t bytesize, common::Device device)
 {
-    {
-        const std::lock_guard<std::mutex> guard(_prepin_mutex);
-        _prepin.reset();
-    }
+    forget_prepin();
 
     if (!Config::prepin() || !reads_through_staging(device))
     {
@@ -634,6 +631,12 @@ common::ResponseCode Streamer::prepin(const std::vector<std::string> & paths, si
                << ", " << request.size() << " file(s), "
                << (bytesize == 0 ? std::string("no bound") : "at most " + std::to_string(bytesize) + " bytes");
     return common::ResponseCode::Success;
+}
+
+void Streamer::forget_prepin()
+{
+    const std::lock_guard<std::mutex> guard(_prepin_mutex);
+    _prepin.reset();
 }
 
 common::ResponseCode Streamer::prepin_wait(unsigned timeout_ms)

@@ -408,7 +408,15 @@ int runai_file_streamer_prepin(
     try
     {
         auto s = static_cast<impl::Streamer *>(streamer);
-        if (s == nullptr || (num_paths != 0 && paths == nullptr))
+        if (s == nullptr)
+        {
+            return static_cast<int>(common::ResponseCode::InvalidParameterError);
+        }
+
+        // Before any refusal: a refused prepin asks for nothing, so the wait must not answer for the one before it.
+        s->forget_prepin();
+
+        if (num_paths != 0 && paths == nullptr)
         {
             return static_cast<int>(common::ResponseCode::InvalidParameterError);
         }

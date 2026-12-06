@@ -97,6 +97,10 @@ struct Streamer
     // Resolves the filesystem strategy, as the first submission would.
     common::ResponseCode prepin(const std::vector<std::string> & paths, size_t bytesize, common::Device device);
 
+    // Leaves prepin_wait() nothing to wait for until the next prepin, for a prepin refused before it
+    // reached prepin().
+    void forget_prepin();
+
     // Waits until every reader the last prepin reached has finished pinning, at most timeout_ms
     // (0 = indefinitely). Success at once when no prepin is pinning; TimedOut on expiry.
     //

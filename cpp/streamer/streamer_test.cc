@@ -6,11 +6,15 @@
 
 #include "streamer/streamer.h"
 
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 #include <gtest/gtest.h>
+#include <condition_variable>
 #include <cstring>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <chrono>
@@ -19,6 +23,8 @@
 
 #include "common/response_code/response_code.h"
 #include "common/submission/submission_id.h"
+#include "posix_io/mock/mock_io_engine.h"
+#include "streamer/impl/streamer/streamer.h"
 
 #include "utils/logging/logging.h"
 #include "utils/random/random.h"
@@ -1146,6 +1152,86 @@ TEST(Prepin, Wait_Returns_Once_The_Readers_Are_Done)
     EXPECT_EQ(std::memcmp(buffer.data(), data.data(), bytesize), 0);
 
     runai_file_streamer_end(streamer);
+}
+
+// A prepin refused for its arguments asks for nothing, so the wait after it answers at once, even
+// while the prepin before it is still pinning.
+TEST(Prepin, A_Refused_Prepin_Leaves_Nothing_To_Wait_For)
+{
+    utils::temp::Env prepin(std::string("RUNAI_STREAMER_PREPIN"), "1");
+    utils::temp::Env strategy(std::string("RUNAI_STREAMER_FS_STRATEGY"), std::string("io_uring_buffered,sync_buffered"));
+    const int success = static_cast<int>(common::ResponseCode::Success);
+
+    utils::temp::File file(utils::random::buffer(8));
+    const char * path = file.path.c_str();
+
+    // A reader builds its engine with the prefill in hand, so holding the build keeps the prepin pinning.
+    std::mutex mutex;
+    std::condition_variable released;
+    bool release = false;
+
+    impl::Streamer::Environment environment;
+    environment.availability = [](posix_io::Strategy) { return common::ResponseCode::Success; };
+    environment.mount = [](const std::string &) -> posix_io::MountCapability
+    {
+        return posix_io::MountCapability{ makedev(8, 1), false, "ext4" };
+    };
+    environment.engine = [&](posix_io::Strategy, const posix_io::AsyncIoConfig & config)
+        -> std::unique_ptr<posix_io::IoEngine>
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        released.wait(lock, [&]() { return release; });
+        return std::make_unique<posix_io::MockIoEngine>(config.depth);
+    };
+
+    impl::Streamer streamer(impl::Config(), std::move(environment));
+
+    // Declared after the streamer, so the build is let go before the streamer joins its readers.
+    struct Unblock
+    {
+        std::mutex & mutex;
+        std::condition_variable & released;
+        bool & release;
+
+        ~Unblock()
+        {
+            {
+                const std::lock_guard<std::mutex> guard(mutex);
+                release = true;
+            }
+            released.notify_all();
+        }
+    } unblock{ mutex, released, release };
+
+    RunaiFileStreamerDevice cuda;
+    cuda.type = RUNAI_FILE_STREAMER_DEVICE_CUDA;
+    cuda.id = 0;
+    RunaiFileStreamerDevice negative = cuda;
+    negative.id = -1;
+    RunaiFileStreamerDevice unknown = cuda;
+    unknown.type = static_cast<RunaiFileStreamerDeviceType>(RUNAI_FILE_STREAMER_DEVICE_CUDA + 1);
+
+    const auto pinning = [&]()
+    {
+        ASSERT_EQ(runai_file_streamer_prepin(&streamer, &path, 1, 0, cuda), success);
+        ASSERT_EQ(runai_file_streamer_prepin_wait(&streamer, 1), static_cast<int>(common::ResponseCode::TimedOut))
+            << "this prepin is still pinning";
+    };
+
+    pinning();
+    EXPECT_EQ(runai_file_streamer_prepin(&streamer, nullptr, 1, 0, cuda),
+              static_cast<int>(common::ResponseCode::InvalidParameterError));
+    EXPECT_EQ(runai_file_streamer_prepin_wait(&streamer, 1), success) << "after null paths";
+
+    pinning();
+    EXPECT_EQ(runai_file_streamer_prepin(&streamer, &path, 1, 0, negative),
+              static_cast<int>(common::ResponseCode::InvalidDevice));
+    EXPECT_EQ(runai_file_streamer_prepin_wait(&streamer, 1), success) << "after a negative ordinal";
+
+    pinning();
+    EXPECT_EQ(runai_file_streamer_prepin(&streamer, &path, 1, 0, unknown),
+              static_cast<int>(common::ResponseCode::UnsupportedDeviceType));
+    EXPECT_EQ(runai_file_streamer_prepin_wait(&streamer, 1), success) << "after an unknown device type";
 }
 
 }; // namespace runai::llm::streamer
