@@ -258,6 +258,38 @@ Controls how the CPU Memory buffer to which tensors are read from the file is be
 
 40 GB. Under distributed streaming this is a node total, divided between the ranks on that node.
 
+#### Containers with a memory limit
+
+The streamer's buffers never take more than this limit, and take about the model size when the model is smaller, so
+with the default a single non-distributed stream buffers at most 40 GB, and less for a smaller model. Under
+distributed streaming the limit is a node total: each rank on the node gets an even share of it, but never less than
+the largest read range, so when that range exceeds the even share the rank budgets add up to more than the limit (4
+ranks, an 8 GB limit and a 6 GB largest range give 4 x 6 GB = 24 GB). Each process that streams a model has its own
+buffers, so when several processes share one container their buffers add up as well. The same holds inside one
+process: each active stream builds its own ring of buffers under this limit, so two concurrent streams with an 8 GB
+limit can hold about 16 GB.
+
+In a container or pod whose memory limit (cgroup) is lower than the sum of those buffers, plus what the processes
+themselves need, loading a large model can end in an out-of-memory kill. For a non-distributed read into host memory,
+what the processes need includes the tensors the caller still holds: under the default `owned=True` the limit bounds
+only the buffers not yet handed to the caller, so peak host memory is the limit plus the buffers behind the tensors
+the caller retains. A returned tensor is a view into its buffer, so holding even a small tensor keeps that whole buffer
+alive until the caller releases it (see [CPU Memory Capping](usage.md#cpu-memory-capping)).
+
+Set `RUNAI_STREAMER_MEMORY_LIMIT` so that the sum fits under the container limit, keeping it at least as large as the
+largest tensor in the file. For example, `RUNAI_STREAMER_MEMORY_LIMIT=8000000000` gives 8 GB of buffers to a container
+with one non-distributed process. With 4 ranks on the node, all in one container, the same value is their total: each
+rank gets 2 GB, or the largest read range if that is larger. `RUNAI_STREAMER_MEMORY_LIMIT=0` gives each process a
+single buffer the size of the largest tensor, the lowest-memory setting. When the streamer runs inside vLLM, the same
+value can be passed as `memory_limit` in `--model-loader-extra-config`.
+
+A caller that knows how many processes share the host can pass its own share instead, as `memory_limit` to
+`stream_file()` / `stream_files()`. It is the bytes of host buffers for that process: it overrides
+`RUNAI_STREAMER_MEMORY_LIMIT`, is never divided between the ranks on the node, and, when positive, is raised to the
+largest read range if it is smaller; `-1` and `0` keep their meanings above. With 4 processes, each passing `memory_limit=2_000_000_000` gives an 8 GB total buffer budget
+whether or not the stream is distributed, provided the largest read range is at most 2 GB. Larger ranges raise
+that budget, so leave room for them and the other memory costs described above when sizing the container.
+
 ### RUNAI_STREAMER_RING_BUFFERS
 
 How many buffers `RUNAI_STREAMER_MEMORY_LIMIT` is divided into when reading into host memory.
@@ -446,6 +478,8 @@ Specifies the path to a certificate bundle to use for HTTPS certificate validati
 
 If defined, this environment variable overrides the value for the profile setting ca_bundle.
 
+The S3 requests trust only the certificates in the file. The HTTPS requests that get credentials from a credential endpoint (`AWS_CONTAINER_CREDENTIALS_FULL_URI`) or from SSO are sent with the certificates in the file, and sent again as without the file, with the system certificates, when that fails to connect. So the file does not restrict which certificate authorities those requests trust, and a request that works without the file still works.
+
 #### Values accepted
 
 String
@@ -453,6 +487,8 @@ String
 ### RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING
 
 Controls parsing the url endpoint for reading from object store 
+
+`0` sends path-style requests (`https://<endpoint>/<bucket>/<key>`), `1` sends virtual-hosted requests (`https://<bucket>.<endpoint>/<key>`)
 
 > [!NOTE]
 > Optional - No need to set this variable for reading from S3
@@ -560,6 +596,25 @@ Non-negative integer, in seconds
 #### Default value
 
 `0` (application-level retries disabled)
+
+### RUNAI_STREAMER_S3_ZERO_COPY
+
+Since version 0.19.0
+
+Downloads each S3 chunk straight into the destination buffer, skipping the extra copy out of the
+AWS CRT's own response buffer. Lowers CPU use; most useful when the host is CPU-bound rather than
+network-bound (for example, few cores relative to link speed, or several NICs in use per #327).
+
+On by default. Set to `0` to fall back to the previous response-stream copy path, for example if
+zero-copy downloads are suspected of causing a regression.
+
+#### Values accepted
+
+Boolean `0` or `1`
+
+#### Default value
+
+`1`
 
 ### RUNAI_STREAMER_GCS_CREDENTIAL_FILE
 

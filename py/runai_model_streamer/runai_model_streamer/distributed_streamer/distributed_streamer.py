@@ -115,6 +115,15 @@ allocated instead, and every range would be copied."""
 DEFAULT_BUFFER_MIN_BYTESIZE = 1024 * 1024 * 1024
 
 
+def host_memory_limit(memory_limit: Optional[int], max_chunk: int) -> Optional[int]:
+    """A caller's memory_limit for this process's host ring, floored at the largest range.
+
+    -1 (unlimited) and 0 (largest range) are modes and pass through unchanged."""
+    if memory_limit is None or memory_limit <= 0:
+        return memory_limit
+    return max(memory_limit, max_chunk or 0)
+
+
 def dist_buffer_bytesize(max_chunk: int) -> int:
     """One staging buffer: the minimum, or the largest chunk if that is bigger.
 
@@ -865,9 +874,14 @@ class DistributedStreamer:
             owned: bool = True,
             discover_ranks: bool = True,
             ring_buffers: Optional[int] = None,
+            memory_limit: Optional[int] = None,
     ) -> None:
         """discover_ranks=False skips the discovery of the local ranks, a collective over all the ranks of the process
-        group, for a read that runs without its peers. Distributed streaming discovers them regardless."""
+        group, for a read that runs without its peers. Distributed streaming discovers them regardless.
+
+        memory_limit is the bytes of host ring for THIS process. It overrides RUNAI_STREAMER_MEMORY_LIMIT, is
+        never divided between the ranks on the node, and is floored at the largest range in the request. None
+        keeps the environment variable or the default."""
 
         # Normalised HERE so no spelling of the host reaches a comparison against "cpu": those decide
         # whether a buffer is handed over and whether this host can broadcast, and None or
@@ -942,16 +956,22 @@ class DistributedStreamer:
             # Passed on as asked. Whether a device destination lets the ring be handed over is the
             # FileStreamer's to decide, because that is where the tensor is copied to the device.
             self.file_streamer.stream_files(
-                file_stream_requests, credentials, device, owned=owned, ring_buffers=ring_buffers
+                file_stream_requests, credentials, device, owned=owned, ring_buffers=ring_buffers,
+                memory_limit=host_memory_limit(memory_limit, self.params.max_chunk),
             )
             built_ring = True
         else:
             if overlap:
-                self._plain_request = (file_stream_requests, credentials, device, owned, ring_buffers)
+                self._plain_request = (
+                    file_stream_requests, credentials, device, owned, ring_buffers,
+                    host_memory_limit(memory_limit, self.params.max_chunk),
+                )
             try:
                 self.distributed_streamer.stream_files(file_stream_requests, credentials, device,
                                                        self.params, owned=owned,
-                                                       ring_buffers=ring_buffers, overlap=overlap)
+                                                       ring_buffers=ring_buffers,
+                                                       memory_limit=memory_limit,
+                                                       overlap=overlap)
             except Exception as error:
                 # Under the overlap the inner stream never takes the group, so its failure is never the
                 # build's; a build that failed as well is chained to it.
@@ -1025,10 +1045,10 @@ class DistributedStreamer:
         # OUTSIDE the handler, whose traceback holds the failed stream's ring and buffers.
         self.distributed_streamer.release_group(poisoned=True)
         self.is_distributed = False
-        requests, credentials, device, owned, ring_buffers = self._plain_request
+        requests, credentials, device, owned, ring_buffers, plain_memory_limit = self._plain_request
         self._plain_request = None
         self.file_streamer.stream_files(requests, credentials, device, owned=owned,
-                                        ring_buffers=ring_buffers)
+                                        ring_buffers=ring_buffers, memory_limit=plain_memory_limit)
         for file_id, chunk_index, buffer in self.file_streamer.get_chunks():
             if (file_id, chunk_index) not in delivered:
                 yield file_id, chunk_index, buffer
@@ -1244,6 +1264,7 @@ class _distributedStreamer:
         self.broadcast_timeout = DEFAULT_BROADCAST_TIMEOUT
         self.num_processes_on_node = 1
         self.max_chunk = 0
+        self.memory_limit = None
         self.owned = True
 
     def __enter__(self) -> _distributedStreamer:
@@ -1517,6 +1538,7 @@ class _distributedStreamer:
             params : _distributedStreamerParams,
             owned: bool,
             ring_buffers: Optional[int] = None,
+            memory_limit: Optional[int] = None,
             overlap: bool = False,
     ) -> None:
         """overlap dispatches this rank's reads before the distribution group is ready, and get_chunks
@@ -1542,6 +1564,7 @@ class _distributedStreamer:
         self._join_params = None
         self.owned = owned
         self.max_chunk = params.max_chunk
+        self.memory_limit = memory_limit
         self.metadata_rows = params.metadata_rows
         # the ranks sharing this host: the divisor for the node-total memory limit (see rank_memory_limit)
         self.num_processes_on_node = params.num_processes_on_node
@@ -1829,7 +1852,12 @@ class _distributedStreamer:
 
         This replaces the previous forced -1. Unlimited sized the host buffer to the whole of this rank's
         share, which is the model-sized allocation the ring buffer exists to remove; the ring makes a
-        bounded limit cheap, so there is no longer a reason to opt out of one by default."""
+        bounded limit cheap, so there is no longer a reason to opt out of one by default.
+
+        A memory_limit passed to stream_files is already this rank's share: it replaces the variable and
+        is not divided."""
+        if self.memory_limit is not None:
+            return host_memory_limit(self.memory_limit, self.max_chunk)
         configured = os.environ.get(RUNAI_STREAMER_MEMORY_LIMIT_ENV_VAR_NAME)
         limit = int(configured) if configured is not None else int(DEFAULT_MEMORY_LIMIT_STRING)
         if limit <= 0:

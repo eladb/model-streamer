@@ -744,7 +744,7 @@ class TestTheOuterStream(unittest.TestCase):
         self.assertEqual(self.names(events), ["start_group", "decide", "distributed_read"])
         events.decide.assert_called_once_with(True)
         self.assertTrue(events.distributed_read.call_args.kwargs["overlap"])
-        self.assertEqual(streamer._plain_request, ([], None, "cpu", True, None))
+        self.assertEqual(streamer._plain_request, ([], None, "cpu", True, None, None))
 
     @patch.dict(os.environ, {OVERLAP: "1"})
     def test_a_node_that_fell_back_reads_plainly_and_creates_no_group(self):
@@ -1238,7 +1238,7 @@ class TestALostGroupFallsBackWithoutHandingOverTwice(unittest.TestCase):
         streamer.file_streamer.get_chunks.return_value = iter(
             [(0, 0, "a"), (0, 1, "b"), (1, 0, "c")])
         streamer.distributed_streamer.release_group = self.events.release_group
-        streamer._plain_request = (["requests"], "credentials", "cuda:0", False, 3)
+        streamer._plain_request = (["requests"], "credentials", "cuda:0", False, 3, 1024)
         return streamer
 
     def test_the_rest_is_streamed_plainly(self):
@@ -1253,7 +1253,7 @@ class TestALostGroupFallsBackWithoutHandingOverTwice(unittest.TestCase):
 
         self.assertEqual(out, [(0, 1, "early"), (0, 0, "a"), (1, 0, "c")])
         self.events.plain_read.assert_called_once_with(["requests"], "credentials", "cuda:0",
-                                                       owned=False, ring_buffers=3)
+                                                       owned=False, ring_buffers=3, memory_limit=1024)
         self.events.release_group.assert_called_once_with(poisoned=True)
         self.assertFalse(streamer.is_distributed)
         self.assertIsNone(streamer._plain_request)
