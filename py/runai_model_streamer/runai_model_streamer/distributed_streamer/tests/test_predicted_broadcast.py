@@ -92,8 +92,7 @@ class Harness(unittest.TestCase):
         with patch.object(module.dist, "broadcast", side_effect=post), \
              patch.object(module, "device_support", return_value=support), \
              patch.object(_distributedStreamer, "slot_is_free", lambda self, st=None: "EVENT_A"):
-            early = early if isinstance(early, deque) else deque(early)
-            out = list(s.stream_predicted(source, received, None, list(in_ring), early))
+            out = list(s.stream_predicted(source, received, None, [in_ring[0] if in_ring else None], deque(early)))
         return posts, out, stream
 
 

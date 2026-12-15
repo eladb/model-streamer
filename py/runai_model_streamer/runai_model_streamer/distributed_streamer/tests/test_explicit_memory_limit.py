@@ -118,7 +118,7 @@ class NonDistributedPathWithExplicitLimit(unittest.TestCase):
         streamer.params = MagicMock()
         streamer.params.max_chunk = 2500
         streamer.is_distributed = False
-        with patch.object(DistributedStreamer, "set_is_distributed", lambda self, d, dev, **_k: None):
+        with patch.object(DistributedStreamer, "set_is_distributed", lambda self, d, dev: None):
             streamer.stream_files(requests, None, "cpu", is_distributed=False,
                                   discover_ranks=False, memory_limit=memory_limit)
         streamer.file_streamer.stream_files.assert_called_once()

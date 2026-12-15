@@ -131,8 +131,9 @@ class TestTheDecisionLeavesTheGroupToTheBuilder(unittest.TestCase):
     def decide(self, free_by_rank, my_rank=0, groups_by_ranks=None):
         job = Job(free_by_rank, my_rank, groups_by_ranks or [list(range(len(free_by_rank)))])
         streamer = job.streamer()
+        streamer.distributed_streamer.builder = MagicMock()
         with job.patched():
-            streamer.set_is_distributed(True, "cuda:1", defer_group=True)
+            streamer.set_is_distributed(True, "cuda:1")
         return streamer, job
 
     def test_enough_memory_distributes_and_creates_no_group(self):
@@ -145,12 +146,13 @@ class TestTheDecisionLeavesTheGroupToTheBuilder(unittest.TestCase):
     def test_a_lost_vote_falls_back_and_gives_up_the_build(self):
         job = Job([50, 40], my_rank=0, groups_by_ranks=[[0, 1]])
         streamer = job.streamer()
+        streamer.distributed_streamer.builder = MagicMock()
         lost = []
         with job.patched(), \
                 patch("torch.distributed.all_gather", side_effect=RuntimeError("peer gone")), \
                 patch.object(module, "_lose_distribution", side_effect=lambda: lost.append(True)), \
                 patch.object(module, "_distribution_is_lost", side_effect=lambda: bool(lost)):
-            streamer.set_is_distributed(True, "cuda:1", defer_group=True)
+            streamer.set_is_distributed(True, "cuda:1")
         self.assertFalse(streamer.is_distributed)
         job.events.create_group.assert_not_called()
         job.events.abandon_builder.assert_called_once_with()
@@ -386,7 +388,7 @@ class TestStartGroup(unittest.TestCase):
         self.streamer.params.set_layout = MagicMock()
         self.streamer.params.my_global_rank = 3
         self.streamer.params.groups_by_ranks = [[2, 3]]
-        self.streamer.distribution_backend_for = MagicMock(return_value="nccl")
+        self.streamer._distribution_backend = MagicMock(return_value="nccl")
 
         for name, value in (("_GroupBuilder", MagicMock(name="builder")),
                             ("resolve_device", MagicMock(return_value="cuda:3"))):
@@ -433,8 +435,8 @@ class TestTheOuterStream(unittest.TestCase):
         streamer.params.set_params = MagicMock()
         streamer.start_group = events.start_group
 
-        def decide(is_distributed, device, defer_group=False):
-            events.decide(defer_group)
+        def decide(is_distributed, device):
+            events.decide()
             streamer.is_distributed = distributes
 
         streamer.set_is_distributed = decide
@@ -448,7 +450,7 @@ class TestTheOuterStream(unittest.TestCase):
         streamer, events = self.streamer()
         streamer.stream_files([], None, "cpu", True)
         self.assertEqual(self.names(events), ["start_group", "decide", "distributed_read"])
-        events.decide.assert_called_once_with(True)
+        events.decide.assert_called_once_with()
         self.assertTrue(events.distributed_read.call_args.kwargs["overlap"])
         self.assertEqual(streamer._plain_request, ([], None, "cpu", True, None, None))
 
@@ -577,7 +579,7 @@ class TestTheFirstSlotIsHandedOverBeforeTheGroup(unittest.TestCase):
                 raise join
 
         def predicted(streamer, source, received, send_stream, outstanding, early):
-            self.events.append(("predicted", tuple(early), tuple(outstanding)))
+            self.events.append(("predicted", tuple(early), () if outstanding[0] is None else (outstanding[0],)))
             if predicted_raises is not None:
                 raise predicted_raises
             return iter(())

@@ -331,8 +331,7 @@ class SafetensorsStreamer:
         self.start_time = timer()
 
         if is_distributed:
-            # Before the headers, so the group build runs beside the header reads.
-            self.file_streamer.prepare(device)
+            self.file_streamer.start_group(device)
 
         # metadata is created on cpu and each process reads it individually
         safetensors_metadatas = safetensors_pytorch.prepare_request(

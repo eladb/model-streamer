@@ -74,6 +74,8 @@ from runai_model_streamer.s3_utils.s3_utils import (
     S3Credentials,
 )
 
+from timeit import default_timer as timer
+
 import logging
 import humanize
 
@@ -138,16 +140,12 @@ def is_global_distribution() -> bool:
 
 
 DEFAULT_OVERLAP_HOLD = 4
-
 OVERLAP_POLL_SECONDS = 0.005
-"""How often a rank waiting for its next slot before the group checks whether the group is built."""
 
 
 def overlap_copies(min_free_bytes: Optional[int], file_stream_requests: List[FileChunks],
                    agreed: Optional["AgreedRing"]) -> int:
-    """How many of its early slots a rank may copy out of its ring before the group, so the ring
-    goes on reading while they wait for their turn: all but the last of DEFAULT_OVERLAP_HOLD,
-    as far as the device ring budget has room for them beside the ring and its receive buffers."""
+    """Extra slots to copy out of the ring before the group is ready, capped by device_ring_budget."""
     wanted = DEFAULT_OVERLAP_HOLD - 1
     if wanted <= 0 or min_free_bytes is None or agreed is None or agreed.buffer_size <= 0:
         return 0
@@ -157,12 +155,10 @@ def overlap_copies(min_free_bytes: Optional[int], file_stream_requests: List[Fil
 
 
 class GroupLost(Exception):
-    """The distribution group was lost after this rank had already handed over tensors of its own,
-    so the load must go on plainly without handing those over twice."""
+    """Raised when the group is lost after this rank already yielded some of its own tensors."""
 
     def __init__(self, delivered: Set[Tuple[int, int]]) -> None:
-        super().__init__(f"the distribution group was lost after {len(delivered)} tensor(s) were "
-                         f"handed over")
+        super().__init__(f"distribution group lost after {len(delivered)} tensor(s) handed over")
         self.delivered = delivered
 
 
@@ -329,14 +325,11 @@ def _retire(entry: Any) -> None:
     _group_cache.setdefault(("retired",), []).append(entry)
 
 
-# Group builds that loads gave up while they still ran (_GroupBuilder.abandon). Every rank must create
-# its groups in the same order, so a later load waits for them before its first collective.
 _abandoned_builds: List[_GroupBuilder] = []
 
 
 def _wait_for_abandoned_builds() -> None:
-    """Waits for the group builds earlier loads gave up while they ran. Not once distribution is lost:
-    a load runs no collective then, and would only wait out a build stuck on a lost peer."""
+    """Wait for builds abandoned by failed loads so every rank creates groups in the same order."""
     if _distribution_is_lost():
         return
     while _abandoned_builds:
@@ -555,12 +548,8 @@ class DistributedStreamer:
         return smallest
 
     def agree_free_memory_before_the_group(self, device: str) -> int:
-        """get_min_device_free_memory without creating the distribution group, for
-        on a thread of its own. The readings travel over the gloo discovery group, so the
-        device-backed group and its communicator can be built beside this rank's reads.
-
-        Every rank of the job takes part and receives every reading, and keeps the smallest among
-        the ranks it will distribute with: the figure the reduction over that group would agree."""
+        """Agree smallest free device memory over the gloo discovery group without creating the
+        distribution group (which is being built on another thread)."""
         _caches_for_this_job()
         discovery = _group_cache.get(("discovery",))
         if discovery is None:
@@ -591,67 +580,22 @@ class DistributedStreamer:
             )
         return smallest
 
-    def distribution_backend_for(self, device: str, log: bool = True) -> Optional[str]:
-        """The backend a distributed load on `device` would use, or None where it streams plainly.
-        log=False decides without saying why, for a caller that only looks ahead."""
-        # environment variable to override default distributed streaming
-        # by default, use distributed streaming only for the nccl backend
+    def _distribution_backend(self, device: str) -> Optional[str]:
         enable_dist = os.environ.get("RUNAI_STREAMER_DIST", "auto")
-        if enable_dist == "0":
+        if enable_dist not in ("1", "auto") or not dist.is_initialized() or self.get_group_size() <= 1 or _distribution_is_lost():
             return None
-        if enable_dist not in ("1", "auto"):
-            raise ValueError(f"Invalid value for RUNAI_STREAMER_DIST: {enable_dist}")
+        backend = get_backend_for_device(device)
+        if (backend is None
+                or (backend == "nccl" and device == "cpu")
+                or (backend == "gloo" and device != "cpu")
+                or (backend == "xccl" and torch.device(device).type != "xpu")
+                or (enable_dist == "auto" and backend not in ("nccl", "xccl"))):
+            return None
+        return backend
 
-        # check if torch distributed is initialized and there are more than one process
-        if not dist.is_initialized():
-            if log:
-                logger.info("[RunAI Streamer][Distributed] Torch distributed is not initialized - fallback to non distributed streaming")
-            return None
-        if self.get_group_size() <= 1:
-            return None
+    def set_is_distributed(self, is_distributed: bool, device: str) -> None:
+        # check if distributed streaming should be used
 
-        # A discovery-machinery collective failed earlier in this job, and group recovery cannot be
-        # re-synchronized across the ranks (see _lose_distribution) - so this load, and every later
-        # one in the job, streams plainly. EVERY RANK CONVERGES HERE: a rank that did not observe
-        # the failure times out once against the missing peer and loses distribution too.
-        if _distribution_is_lost():
-            if log:
-                logger.warning(
-                    "[RunAI Streamer][Distributed] Warning: a distributed streaming collective failed "
-                    "earlier in this job and the ranks can no longer agree on group creation - "
-                    "fallback to non distributed streaming until the process group is reinitialized"
-                )
-            return None
-
-        # Do not distribute if backend type does not match device type
-        # In auto mode, do not distribute if backend is not nccl
-        backend_name = get_backend_for_device(device)
-        if backend_name is None:
-            if log:
-                logger.info("[RunAI Streamer][Distributed] Note: Torch distributed has no backend for %s device (%s) - fallback to non distributed streaming", device, dist.get_backend_config())
-            return None
-        if backend_name == "nccl" and device == "cpu":
-            # torch 2.0 lists a plain nccl group under cpu as well, but nccl cannot broadcast CPU tensors
-            if log:
-                logger.info("[RunAI Streamer][Distributed] Note: Torch distributed backend %s is not supported for CPU device - fallback to non distributed streaming", backend_name)
-            return None
-        if backend_name == "gloo" and device != "cpu":
-            if log:
-                logger.info("[RunAI Streamer][Distributed] Note: Torch distributed backend %s is not supported for %s device - fallback to non distributed streaming", backend_name, device)
-            return None
-        if backend_name == "xccl" and torch.device(device).type != "xpu":
-            if log:
-                logger.info("[RunAI Streamer][Distributed] Note: Torch distributed backend %s is not supported for %s device - fallback to non distributed streaming", backend_name, device)
-            return None
-        if enable_dist == "auto" and backend_name not in ("nccl", "xccl"):
-            if log:
-                logger.info("[RunAI Streamer][Distributed] Note: Torch distributed backend %s is not supported by default for distributed streaming - To allow this backend, set RUNAI_STREAMER_DIST to `1`", backend_name)
-            return None
-        return backend_name
-
-    def set_is_distributed(self, is_distributed: bool, device: str, defer_group: bool = False) -> None:
-        """defer_group agrees the free memory without creating the group, which is being built
-        elsewhere."""
         # CLEARED FIRST, because this object is reused across loads. A figure measured before the
         # last model occupied the device would size a ring far too large, and nothing downstream
         # can tell a stale reading from a fresh one.
@@ -661,8 +605,58 @@ class DistributedStreamer:
             self.is_distributed = False
             return
 
-        backend_name = self.distribution_backend_for(device)
-        self.is_distributed = backend_name is not None
+        # environment variable to override default distributed streaming
+        # by default, use distributed streaming only for the nccl backend
+        enable_dist = os.environ.get("RUNAI_STREAMER_DIST", "auto")
+        if enable_dist == "0":
+            self.is_distributed = False
+        elif enable_dist == "1":
+            self.is_distributed = True
+        elif enable_dist == "auto":
+            self.is_distributed = True
+        else:
+            raise ValueError(f"Invalid value for RUNAI_STREAMER_DIST: {enable_dist}")
+
+        # check if torch distributed is initialized and there are more than one process
+        if self.is_distributed:
+            self.is_distributed = dist.is_initialized()
+            if not self.is_distributed:
+                logger.info("[RunAI Streamer][Distributed] Torch distributed is not initialized - fallback to non distributed streaming")
+            self.is_distributed = self.is_distributed and self.get_group_size() > 1
+
+        # A discovery-machinery collective failed earlier in this job, and group recovery cannot be
+        # re-synchronized across the ranks (see _lose_distribution) - so this load, and every later
+        # one in the job, streams plainly. EVERY RANK CONVERGES HERE: a rank that did not observe
+        # the failure times out once against the missing peer and loses distribution too.
+        if self.is_distributed and _distribution_is_lost():
+            logger.warning(
+                "[RunAI Streamer][Distributed] Warning: a distributed streaming collective failed "
+                "earlier in this job and the ranks can no longer agree on group creation - "
+                "fallback to non distributed streaming until the process group is reinitialized"
+            )
+            self.is_distributed = False
+
+        # Do not distribute if backend type does not match device type
+        # In auto mode, do not distribute if backend is not nccl
+        backend_name = None
+        if self.is_distributed:
+            backend_name = get_backend_for_device(device)
+            if backend_name is None:
+                logger.info("[RunAI Streamer][Distributed] Note: Torch distributed has no backend for %s device (%s) - fallback to non distributed streaming", device, dist.get_backend_config())
+                self.is_distributed = False
+            elif backend_name == "nccl" and device == "cpu":
+                # torch 2.0 lists a plain nccl group under cpu as well, but nccl cannot broadcast CPU tensors
+                logger.info("[RunAI Streamer][Distributed] Note: Torch distributed backend %s is not supported for CPU device - fallback to non distributed streaming", backend_name)
+                self.is_distributed = False
+            elif backend_name == "gloo" and device != "cpu":
+                logger.info("[RunAI Streamer][Distributed] Note: Torch distributed backend %s is not supported for %s device - fallback to non distributed streaming", backend_name, device)
+                self.is_distributed = False
+            elif backend_name == "xccl" and torch.device(device).type != "xpu":
+                logger.info("[RunAI Streamer][Distributed] Note: Torch distributed backend %s is not supported for %s device - fallback to non distributed streaming", backend_name, device)
+                self.is_distributed = False
+            elif enable_dist == "auto" and backend_name not in ("nccl", "xccl"):
+                logger.info("[RunAI Streamer][Distributed] Note: Torch distributed backend %s is not supported by default for distributed streaming - To allow this backend, set RUNAI_STREAMER_DIST to `1`", backend_name)
+                self.is_distributed = False
 
         # The backend the distribution group will be created with - ALWAYS NAMED, never the default
         # group's backend map (see the _group_cache comment for what an unnamed backend smuggles
@@ -682,7 +676,8 @@ class DistributedStreamer:
         # the JOB - there is nothing here for the ranks to agree at runtime.
         if self.is_distributed and can_measure_device_memory(device) and backend_name in ("nccl", "xccl"):
             try:
-                free_memory = (self.agree_free_memory_before_the_group(device) if defer_group
+                free_memory = (self.agree_free_memory_before_the_group(device)
+                               if self.distributed_streamer.builder is not None
                                else self.get_min_device_free_memory(device))
             except Exception:
                 # ONLY a recorded loss of distribution falls back here - the group could not be
@@ -718,29 +713,20 @@ class DistributedStreamer:
                 # released would ask for a new group alone on the next read, and block there until the
                 # timeout. __exit__ releases it, where every rank does so together.
 
-    def prepare(self, device: str) -> None:
-        """For a distributed load, before its headers are read, on every rank: starts building the
-        distribution group on a thread of its own."""
-        self.start_group(host_or_device(device))
-
     def start_group(self, device: str) -> None:
-        """Starts building the distribution group on a thread of its own, unless it is building or
-        held already. Every rank of the job must call this for the same load, because each builds
-        every node's group."""
+        """Start building the distribution group on a background thread unless already building or held."""
         inner = self.distributed_streamer
         if inner.builder is not None or inner.holds_group():
             return
         device = host_or_device(device)
         try:
             self.params.set_layout(True)
-            backend = self.distribution_backend_for(device, log=False)
+            backend = self._distribution_backend(device)
         except Exception:
-            # stream_files meets the same failure where it is reported, and falls back there.
             logger.debug("[RunAI Streamer][Distributed] not building the group ahead", exc_info=True)
             return
         if backend is None:
             return
-
         params = copy.copy(self.params)
         params.distribution_backend = backend
         inner.builder = _GroupBuilder(params, resolve_device(device))
@@ -791,7 +777,7 @@ class DistributedStreamer:
         # check if distributed streaming can be used
         if is_distributed:
             self.start_group(device)
-        self.set_is_distributed(is_distributed, device, defer_group=True)
+        self.set_is_distributed(is_distributed, device)
 
         if not self.is_distributed:
             # Passed on as asked. Whether a device destination lets the ring be handed over is the
@@ -1301,11 +1287,9 @@ class _distributedStreamer:
         return my_local_group
 
     def holds_group(self) -> bool:
-        """Whether this instance holds the current job's distribution group."""
         return self.distribution_group is not None and self.group_job is _caches_for_this_job()
 
     def take_group(self, built: _distributedStreamer) -> None:
-        """Holds the group `built` created, as if this instance had created it."""
         if (self.distribution_group is not None and self.distribution_group is not built.distribution_group
                 and not self.group_is_cached):
             _retire(self.distribution_group)
@@ -1314,7 +1298,6 @@ class _distributedStreamer:
         built.distribution_group = None
 
     def abandon_builder(self) -> None:
-        """Gives up the group being built ahead, without waiting for it: distribution is lost."""
         builder, self.builder = self.builder, None
         if builder is not None:
             builder.abandon()
@@ -1760,18 +1743,12 @@ class _distributedStreamer:
 
         chunks_to_read = [self.total_chunks_to_read]
 
-        # The ring slot this rank is holding, in a list so the finally below and the predicted loop -
+        # The slot this rank is holding, in a cell so the finally below and the predicted loop -
         # which is a generator of its own - name the same one.
-        outstanding: List[Filled] = []
-        # Handed over before the group was taken and not sent yet, oldest first: copies out of the
-        # ring, then at most one ring slot, which is outstanding[0].
+        outstanding = [None]
         early: Deque[Filled] = deque()
 
         try:
-            # Overlap: this rank's own slots are handed over while the group is
-            # still being built, because the peers receive each one in its turn. Each is then copied
-            # out of the ring while the build runs and `copies` allows, so the ring reads on; one that
-            # is not copied stays in the ring and ends the loop.
             if self._join_params is not None:
                 params, self._join_params = self._join_params, None
                 delivered: Set[Tuple[int, int]] = set()
@@ -1781,7 +1758,7 @@ class _distributedStreamer:
                     filled = source.next_slot()
                     if filled is None:
                         break
-                    outstanding.append(filled)
+                    outstanding[0] = filled
                     for row in filled.ranges:
                         delivered.add((row.file_id, row.range_index))
                         view = filled.memory[row.offset: row.offset + row.size]
@@ -1793,20 +1770,20 @@ class _distributedStreamer:
                         break
                     copied, done = copied_out
                     source.release_ahead(filled, done)
-                    del outstanding[0]
+                    outstanding[0] = None
                     early.append(copied)
                     if not self.next_slot_before_group(source, builder):
                         break
                 if early:
                     logger.debug(f"[RunAI Streamer][Distributed] Rank {self.original_group_rank}: "
                                  f"handed over {len(early)} slot(s) of its own before taking the "
-                                 f"group, {len(early) - len(outstanding)} of them copied out of "
+                                 f"group, {len(early) - (outstanding[0] is not None)} of them copied out of "
                                  f"the ring")
                 try:
                     self.join_group(params, getattr(source, "settle", None))
                 except Exception as error:
                     # Closed, not released: a release resumes the ring, which reads another slot.
-                    outstanding.clear()
+                    outstanding[0] = None
                     early.clear()
                     source.close()
                     if _distribution_is_lost():
@@ -1828,8 +1805,7 @@ class _distributedStreamer:
                     filled = early.popleft()
                 else:
                     filled = source.next_slot()
-                    if filled is not None:
-                        outstanding.append(filled)
+                    outstanding[0] = filled
                 ranges = filled.ranges if filled else []
                 chunk_count_in_batch = len(ranges)
                 current_data_size = len(filled.memory) if filled else 0
@@ -1862,7 +1838,7 @@ class _distributedStreamer:
                 # views into it, so releasing earlier would let the next fill overwrite them.
                 if filled:
                     source.release(filled, self.slot_is_free(send_stream))
-                    del outstanding[0]
+                    outstanding[0] = None
 
         except GroupLost:
             self.is_error = True
@@ -1890,11 +1866,10 @@ class _distributedStreamer:
             # NCCL's own. A slot nobody releases is never refilled, stream_predicted joins the send
             # it posted on the way out, and the slot is a torch allocation that NCCL recordStreams,
             # so the allocator will not hand that block to anyone else while the send reads it.
-            outstanding.clear()
+            outstanding[0] = None
             raise
         finally:
-            # A read release_ahead() started drives the streamer from its own thread, and the
-            # streamer must not be touched or torn down under it.
+            # Join any background release_ahead read before touching or tearing down the streamer.
             settle = getattr(source, "settle", None)
             if settle is not None:
                 try:
@@ -1909,7 +1884,7 @@ class _distributedStreamer:
             # A FINALLY, because an exception from the broadcast leaves the slot held with no
             # other path back. A source the library refills is resumed BY the release, and the
             # event goes with it, so the pool can wait on that event instead of the whole stream.
-            if outstanding:
+            if outstanding[0] is not None:
                 try:
                     # NO GUARD HERE, deliberately. Asking it again would re-raise whatever stopped
                     # the loop - a caller that moved streams fails the check at the release above,
@@ -1994,8 +1969,7 @@ class _distributedStreamer:
         return buffer.clone()
 
     def copy_out(self, filled: Filled, send_stream: Any) -> Optional[Tuple[Filled, Any]]:
-        """A device copy of filled, to send in its turn instead of the ring slot, and the event that
-        slot is released with. None where the device has no room for the copy."""
+        """Copy filled to a separate device buffer so its ring slot can be refilled; None on OOM."""
         size = len(filled.memory)
         try:
             copied = aligned_device_buffer(size, self.device)[:size]
@@ -2007,16 +1981,13 @@ class _distributedStreamer:
             return None
         copied.copy_(filled.memory)
         done = self.slot_is_free(send_stream)
-        # Waited for HERE: a slot released with an event still running stays out of the ring until
-        # the next release, which before the group is a whole slot's read away.
+        # Synchronize before releasing so the ring slot can be refilled immediately.
         if done is not None:
             done.synchronize()
         return Filled(memory=copied, ranges=filled.ranges), done
 
     @staticmethod
     def next_slot_before_group(source: DirectDistributionSource, builder: Any) -> bool:
-        """Wait for the slot release_ahead() is reading or for the group, whichever comes first.
-        True when the slot did and the group is still being built."""
         while not source.wait_ahead(OVERLAP_POLL_SECONDS):
             if builder.done():
                 return False
@@ -2113,15 +2084,14 @@ class _distributedStreamer:
                             source.release(outstanding[0], pending_event)
                             # CLEARED AS IT GOES BACK. next_slot below can raise, and the finally in
                             # get_chunks would otherwise hand the same slot back a second time.
-                            del outstanding[0]
+                            outstanding[0] = None
                         if early:
                             filled = early.popleft()
                             handed_over = True
                         else:
                             filled = source.next_slot()
-                            if filled is not None:
-                                outstanding.append(filled)
-                        from_ring = filled is not None and bool(outstanding) and outstanding[0] is filled
+                            outstanding[0] = filled
+                        from_ring = filled is not None and outstanding[0] is filled
                         self.check_fill_matches_prediction(rows, filled.ranges if filled else [],
                                                            filled.memory if filled else None)
                         buffer = filled.memory
@@ -2157,19 +2127,16 @@ class _distributedStreamer:
 
             if from_ring:
                 source.release(outstanding[0], pending_event)
-                del outstanding[0]
+                outstanding[0] = None
 
             # THE NET UNDER THE WHOLE SCHEME. A peer reads these bytes at offsets it computed instead of
             # received, so a slot the ring filled and no rank expected is never sent, and the weights in
             # it go missing with nothing raised.
-            if early:
-                leftover = early[0]
-            else:
-                leftover = source.next_slot()
-                if leftover is not None:
-                    # Held, so the finally in get_chunks hands it back instead of stranding the ring.
-                    outstanding.append(leftover)
+            leftover = early[0] if early else source.next_slot()
             if leftover is not None:
+                if not early:
+                    # Held, so the finally in get_chunks hands it back instead of stranding the ring.
+                    outstanding[0] = leftover
                 raise RuntimeError(
                     "the ring had a slot left that no rank predicted - the prediction and the stream "
                     "disagree about how much this rank reads"
@@ -2316,14 +2283,8 @@ _GROUP_STATE = ("distribution_group", "group_job", "distribution_backend", "grou
 
 
 class _GroupBuilder:
-    """Builds the distribution group, and a device-backed group's communicator, on a thread of its
-    own.
-
-    ITS OWN _distributedStreamer, so the thread shares no instance state with the main thread: the
-    main thread takes the group with adopt(), or gives it up with abandon(). While it builds, the
-    main thread must create no group - every rank has to create its groups in the same order - and
-    may use the discovery group only where this thread does not: the free memory agreement runs for
-    device-backed groups, and only a gloo group casts a cache vote."""
+    """Builds the distribution group (and nccl/xccl communicator) on a background thread.
+    Owns a private _distributedStreamer so no state is shared with the main thread."""
 
     def __init__(self, params: _distributedStreamerParams, device: torch.device) -> None:
         self._streamer = _distributedStreamer(None)
@@ -2344,7 +2305,6 @@ class _GroupBuilder:
                 set_device(self._device)
             group = self._streamer.create_group(self._params)
             if self._params.distribution_backend in ("nccl", "xccl"):
-                # The first collective on a device-backed group is what builds its communicator.
                 warm = torch.zeros(1, dtype=torch.int64, device=self._device)
                 dist.all_reduce(warm, group=group)
                 warm.item()
@@ -2363,11 +2323,9 @@ class _GroupBuilder:
         self._thread.join()
 
     def failure(self) -> Optional[BaseException]:
-        """What the build raised, once it has ended; None while it runs, or if it succeeded."""
         return self._error if self.done() else None
 
     def adopt(self, target: _distributedStreamer) -> None:
-        """Waits for the build and gives `target` the group, then raises whatever the build raised."""
         self._thread.join()
         if self._streamer.distribution_group is not None:
             target.take_group(self._streamer)
@@ -2375,8 +2333,6 @@ class _GroupBuilder:
             raise self._error
 
     def abandon(self) -> None:
-        """Gives the group up without waiting for the build, which retires it when it ends. The next
-        load waits for a build that is still running (_wait_for_abandoned_builds)."""
         with self._lock:
             if not self._finished:
                 self._abandoned = True
@@ -2386,8 +2342,7 @@ class _GroupBuilder:
             self._streamer.release_group(poisoned=True)
 
     def _retire(self) -> None:
-        # Never destroyed from here: destroying a group changes torch's global group state, which
-        # the main thread may be reading.
+        # Never destroy from this thread: mutates torch's global group state.
         if self._streamer.distribution_group is None:
             return
         if self._streamer.group_is_cached:
