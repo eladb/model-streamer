@@ -1245,8 +1245,7 @@ class TestDistributedStreamer(unittest.TestCase):
             # the idle ranks wait here, outside the streamer
             dist.barrier()
 
-    OVERLAP_ENV = {"RUNAI_STREAMER_DIST": "1", "RUNAI_STREAMER_DIST_BUFFER_MIN_BYTESIZE": "0",
-                   "RUNAI_STREAMER_OVERLAP_GROUP": "1"}
+    OVERLAP_ENV = {"RUNAI_STREAMER_DIST": "1", "RUNAI_STREAMER_DIST_BUFFER_MIN_BYTESIZE": "0"}
 
     @contextlib.contextmanager
     def recorded_order(self, hold_group_until=None):
@@ -1410,14 +1409,14 @@ class TestDistributedStreamer(unittest.TestCase):
     def test_2_overlap_direct_hands_over_its_hold_before_the_group(self):
         # Longer than the hold at every rank up to eight, so the copies and the ring slot after
         # them are sent while the ring goes on; and shorter, so the stream ends among the copies.
-        for hold in ("1", "4"):
-            for sizes, longer in (([2048] * 24, [2048] * 16), True), (([2048] * 2, [2048]), False):
-                with self.subTest(hold=hold, ranges=sum(map(len, sizes))):
-                    self._direct_before_the_group(sizes, longer, hold)
+        for sizes, longer in (([2048] * 24, [2048] * 16), True), (([2048] * 2, [2048]), False):
+            with self.subTest(ranges=sum(map(len, sizes))):
+                self._direct_before_the_group(sizes, longer)
         if self.rank == 0:
             print(f"\n✅ Direct own slots before the group verified on all {self.world_size} ranks.")
 
-    def _direct_before_the_group(self, sizes, longer, hold):
+    def _direct_before_the_group(self, sizes, longer):
+        hold = distributed_streamer_module.DEFAULT_OVERLAP_HOLD
         requests = self._prepare_file_requests([{"size": sum(s), "chunks": s} for s in sizes])
         original = {}
         for req in requests:
@@ -1426,7 +1425,7 @@ class TestDistributedStreamer(unittest.TestCase):
 
         counts = collections.Counter()
         received = {req.id: [None] * len(req.sizes) for req in requests}
-        with patch.dict(os.environ, {**self.OVERLAP_ENV, "RUNAI_STREAMER_OVERLAP_HOLD": hold}), \
+        with patch.dict(os.environ, self.OVERLAP_ENV), \
                 self.sent_from_the_host(self.THREE_SLOTS), \
                 self.counted_before_the_group(counts) as (before, joined), \
                 self.recorded_order(hold_group_until=joined.is_set) as order:
@@ -1438,14 +1437,14 @@ class TestDistributedStreamer(unittest.TestCase):
                 mine = sum(len(fc.sizes) for fc in inner.rank_file_chunks_list)
                 if reads:
                     self.assertEqual(inner.file_streamer.requests_iterator.num_buffers, 3)
-                    self.assertEqual(inner.overlap_copies, int(hold) - 1)
+                    self.assertEqual(inner.overlap_copies, hold - 1)
                 for req_id, chunk_idx, tensor in streamer.get_chunks():
                     counts[(req_id, chunk_idx)] += 1
                     received[req_id][chunk_idx] = tensor.cpu().numpy().tobytes()
 
         if longer:
-            self.assertGreater(mine, 4, "this rank's share is longer than a hold of 4")
-        self.assertEqual(before, [min(mine, int(hold))], "the whole hold, or the whole share")
+            self.assertGreater(mine, hold, f"this rank's share is longer than a hold of {hold}")
+        self.assertEqual(before, [min(mine, hold)], "the whole hold, or the whole share")
         self.assertIn("create_group:builder", order)
         self.assertEqual(set(counts.values()), {1}, "a tensor came out twice")
         for req_id, chunks in received.items():
@@ -1480,7 +1479,7 @@ class TestDistributedStreamer(unittest.TestCase):
                             counts[chunk_idx] += 1
                             chunks[chunk_idx] = tensor.cpu().numpy().tobytes()
                         self.assertFalse(streamer.is_distributed)
-            self.assertEqual(before, [min(mine, distributed_streamer_module.overlap_hold())])
+            self.assertEqual(before, [min(mine, distributed_streamer_module.DEFAULT_OVERLAP_HOLD)])
             self.assertEqual(set(counts.values()), {1}, "a tensor came out twice")
             self.assertEqual(b"".join(chunks), original)
         finally:

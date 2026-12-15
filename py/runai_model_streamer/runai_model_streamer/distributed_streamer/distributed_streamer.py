@@ -21,7 +21,6 @@ from runai_model_streamer.file_streamer import (
 )
 
 from runai_model_streamer.file_streamer.file_streamer import host_or_device, resolve_device
-from runai_model_streamer.libstreamer.libstreamer import prepin_enabled
 
 from runai_model_streamer.file_streamer.device_support import device_support
 
@@ -140,67 +139,23 @@ def is_global_distribution() -> bool:
     return int(os.environ.get("RUNAI_STREAMER_DIST_GLOBAL", "0")) == 1
 
 
-def overlap_group_enabled() -> bool:
-    """RUNAI_STREAMER_OVERLAP_GROUP=1: the distribution group is built on a thread of its own from
-    the start of the load, each rank dispatches its reads and hands over its own slots without
-    waiting for it, and only the exchange between the ranks waits for the group."""
-    return os.environ.get("RUNAI_STREAMER_OVERLAP_GROUP") == "1"
-
-
 DEFAULT_OVERLAP_HOLD = 4
 
 OVERLAP_POLL_SECONDS = 0.005
 """How often a rank waiting for its next slot before the group checks whether the group is built."""
 
 
-def overlap_hold() -> int:
-    """RUNAI_STREAMER_OVERLAP_HOLD, under RUNAI_STREAMER_OVERLAP_GROUP=1: the most of its own slots a
-    rank hands over before the group is usable. 1 hands over the first slot only."""
-    value = os.environ.get("RUNAI_STREAMER_OVERLAP_HOLD")
-    if value is None:
-        return DEFAULT_OVERLAP_HOLD
-    try:
-        hold = int(value)
-    except ValueError:
-        hold = 0
-    if hold >= 1:
-        return hold
-    logger.warning(f"[RunAI Streamer][Distributed] Warning: RUNAI_STREAMER_OVERLAP_HOLD={value!r} is "
-                   f"not a positive integer - using {DEFAULT_OVERLAP_HOLD}")
-    return DEFAULT_OVERLAP_HOLD
-
-
 def overlap_copies(min_free_bytes: Optional[int], file_stream_requests: List[FileChunks],
                    agreed: Optional["AgreedRing"]) -> int:
     """How many of its early slots a rank may copy out of its ring before the group, so the ring
-    goes on reading while they wait for their turn: all but the last of RUNAI_STREAMER_OVERLAP_HOLD,
+    goes on reading while they wait for their turn: all but the last of DEFAULT_OVERLAP_HOLD,
     as far as the device ring budget has room for them beside the ring and its receive buffers."""
-    wanted = overlap_hold() - 1
+    wanted = DEFAULT_OVERLAP_HOLD - 1
     if wanted <= 0 or min_free_bytes is None or agreed is None or agreed.buffer_size <= 0:
         return 0
     budget = device_ring_budget(min_free_bytes, file_stream_requests)
     room = budget // agreed.buffer_size - agreed.num_buffers - agreed.receive_buffers
     return max(0, min(wanted, room))
-
-
-PREPIN_ORDERS = ("before", "with", "after")
-
-PREPIN_WAIT_SECONDS = 2.0
-"""How long the group build waits for the pins under RUNAI_STREAMER_PREPIN_ORDER=before. The pins
-are an optimization, so a slow prefill delays the group by at most this and then runs beside it."""
-
-
-def prepin_order() -> str:
-    """RUNAI_STREAMER_PREPIN_ORDER, for a distributed load with RUNAI_STREAMER_PREPIN=1: when its
-    prefill runs against the distribution group build. `before` (the default) pins first and builds
-    the group once the pins are done or PREPIN_WAIT_SECONDS have passed; `with` pins after the
-    headers, beside the build; `after` pins once the group is built."""
-    value = os.environ.get("RUNAI_STREAMER_PREPIN_ORDER", "before")
-    if value in PREPIN_ORDERS:
-        return value
-    logger.warning(f"[RunAI Streamer][Distributed] Warning: RUNAI_STREAMER_PREPIN_ORDER={value!r} is "
-                   f"not one of {', '.join(PREPIN_ORDERS)} - using before")
-    return "before"
 
 
 class GroupLost(Exception):
@@ -521,10 +476,6 @@ class DistributedStreamer:
         self._ring_info: Optional[Tuple[int, int, int, str]] = None
         # What get_chunks streams plainly when the group is lost after it handed tensors over.
         self._plain_request: Optional[Tuple[Any, ...]] = None
-        # The prefill prepare() left for stream_files, as (order, paths, bytesize).
-        self._prepin_pending: Optional[Tuple[str, List[str], int]] = None
-        # Whether the group is built only once the pins prepare() started are done.
-        self._pins_before_group = False
 
     def __enter__(self) -> DistributedStreamer:
         self.file_streamer.__enter__()
@@ -617,7 +568,7 @@ class DistributedStreamer:
 
     def agree_free_memory_before_the_group(self, device: str) -> int:
         """get_min_device_free_memory without creating the distribution group, for
-        RUNAI_STREAMER_OVERLAP_GROUP=1. The readings travel over the gloo discovery group, so the
+        on a thread of its own. The readings travel over the gloo discovery group, so the
         device-backed group and its communicator can be built beside this rank's reads.
 
         Every rank of the job takes part and receives every reading, and keeps the smallest among
@@ -715,7 +666,7 @@ class DistributedStreamer:
 
     def set_is_distributed(self, is_distributed: bool, device: str, defer_group: bool = False) -> None:
         """defer_group agrees the free memory without creating the group, which is being built
-        elsewhere (RUNAI_STREAMER_OVERLAP_GROUP=1)."""
+        elsewhere."""
         # CLEARED FIRST, because this object is reused across loads. A figure measured before the
         # last model occupied the device would size a ring far too large, and nothing downstream
         # can tell a stale reading from a fresh one.
@@ -782,28 +733,17 @@ class DistributedStreamer:
                 # released would ask for a new group alone on the next read, and block there until the
                 # timeout. __exit__ releases it, where every rank does so together.
 
-    def prepare(self, device: str, prepin: Optional[Tuple[List[str], int]] = None) -> None:
-        """For a distributed load, before its headers are read, on every rank. Places the prefill of
-        `prepin` - (paths, bytesize), or None for none - against the group build as
-        RUNAI_STREAMER_PREPIN_ORDER says, and under RUNAI_STREAMER_OVERLAP_GROUP=1 starts building
-        the group. Does nothing with neither flag set."""
-        device = host_or_device(device)
-        self._prepin_pending = None
-        self._pins_before_group = False
-        if prepin is not None and prepin_enabled():
-            order = prepin_order()
-            if order == "before":
-                self._pins_before_group = self.prepin(prepin[0], prepin[1], device, True)
-            else:
-                self._prepin_pending = (order, prepin[0], prepin[1])
-        self.start_group(device)
+    def prepare(self, device: str) -> None:
+        """For a distributed load, before its headers are read, on every rank: starts building the
+        distribution group on a thread of its own."""
+        self.start_group(host_or_device(device))
 
     def start_group(self, device: str) -> None:
-        """Under RUNAI_STREAMER_OVERLAP_GROUP=1, starts building the distribution group on a thread
-        of its own, unless it is building or held already. Every rank of the job must call this for
-        the same load, because each builds every node's group."""
+        """Starts building the distribution group on a thread of its own, unless it is building or
+        held already. Every rank of the job must call this for the same load, because each builds
+        every node's group."""
         inner = self.distributed_streamer
-        if not overlap_group_enabled() or inner.builder is not None or inner.holds_group():
+        if inner.builder is not None or inner.holds_group():
             return
         device = host_or_device(device)
         try:
@@ -818,52 +758,7 @@ class DistributedStreamer:
 
         params = copy.copy(self.params)
         params.distribution_backend = backend
-        before = None
-        if self._pins_before_group:
-            before = lambda: self.file_streamer.prepin_wait(PREPIN_WAIT_SECONDS)
-        inner.builder = _GroupBuilder(params, resolve_device(device), before)
-
-    def _wait_for_pins(self) -> None:
-        """Holds the group build until the pins prepare() started are done, at most
-        PREPIN_WAIT_SECONDS: building a communicator beside cuMemHostRegister slows both."""
-        if not self._pins_before_group:
-            return
-        self._pins_before_group = False
-        started = timer()
-        done = self.file_streamer.prepin_wait(PREPIN_WAIT_SECONDS)
-        logger.debug(f"[RunAI Streamer][Distributed] waited {(timer() - started) * 1000:.1f} ms for "
-                     f"the pins before the group ({'done' if done else 'not done' if done is False else 'unknown'})")
-
-    def prepin(self, paths: List[str], bytesize: int, device: str, is_distributed: bool,
-               discover_ranks: bool = True) -> bool:
-        """FileStreamer.prepin for a load that will read `paths`, with RUNAI_STREAMER_PREPIN=1.
-
-        Discovers the local ranks first, as stream_files would, because the readers the prepin builds
-        divide their depth by the ranks on the node. A distributed load reads a share of `paths` on each
-        rank, so `bytesize` is divided between the ranks; too small a share only leaves the rest to be
-        pinned on demand."""
-        if not prepin_enabled():
-            return False
-
-        started = timer()
-        try:
-            self.params.set_layout(discover_ranks or is_distributed)
-        except Exception:
-            if not _distribution_is_lost():
-                raise
-            logger.warning(
-                "[RunAI Streamer][Distributed] Warning: local rank discovery failed - "
-                "fallback to non distributed streaming", exc_info=True)
-            self.params.set_rank_without_discovery()
-        logger.debug(f"[RunAI Streamer][Distributed] prepin found the local ranks in "
-                     f"{(timer() - started) * 1000:.1f} ms")
-
-        share = bytesize
-        if is_distributed and bytesize > 0:
-            sharing = (self.get_group_size() if is_global_distribution()
-                       else (self.params.num_processes_on_node or 1))
-            share = -(-bytesize // max(1, sharing))
-        return self.file_streamer.prepin(paths, share, device)
+        inner.builder = _GroupBuilder(params, resolve_device(device))
 
     def stream_files(
             self,
@@ -893,13 +788,6 @@ class DistributedStreamer:
         self._ring_info = None
         self._plain_request = None
 
-        # Only the model's own stream takes the prefill prepare() left; the header reads pass by.
-        pending = None
-        if is_distributed:
-            pending, self._prepin_pending = self._prepin_pending, None
-        if pending is not None and pending[0] == "with":
-            self.prepin(pending[1], pending[2], device, True)
-
         # A discovery failure must not fail the load. Discovery runs a collective, and its failure
         # - gloo missing, no interface, a peer that never joined - already ended distribution for
         # the job (_lose_distribution, which is what the check below recognizes); this load still
@@ -919,38 +807,12 @@ class DistributedStreamer:
                      f"{(timer() - started) * 1000:.1f} ms")
 
         # check if distributed streaming can be used
-        overlap = overlap_group_enabled()
         if is_distributed:
             self.start_group(device)
-            if not overlap:
-                self._wait_for_pins()
         started = timer()
-        self.set_is_distributed(is_distributed, device, defer_group=overlap)
+        self.set_is_distributed(is_distributed, device, defer_group=True)
         logger.debug(f"[RunAI Streamer][Distributed] chose {'distributed' if self.is_distributed else 'plain'} "
                      f"streaming in {(timer() - started) * 1000:.1f} ms")
-
-        # The group is created BEFORE dispatching, so a creation failure can still choose the plain
-        # path. Creation needs every rank of the job; a peer that lost distribution never joins,
-        # this rank times out here - once, before any stream state exists - and falls back for this
-        # load too, instead of failing it. For the device path the group already exists
-        # (get_min_device_free_memory created it) and this returns the held handle.
-        #
-        # Under RUNAI_STREAMER_OVERLAP_GROUP=1 the group is being built on a thread of its own, and
-        # get_chunks takes it once this rank's first slots are handed over (see join_group).
-        if self.is_distributed and not overlap:
-            try:
-                self.distributed_streamer.create_group(self.params)
-            except Exception:
-                if not _distribution_is_lost():
-                    raise
-                logger.warning(
-                    "[RunAI Streamer][Distributed] Warning: could not create the distribution "
-                    "group - fallback to non distributed streaming", exc_info=True)
-                self.is_distributed = False
-
-        if pending is not None and pending[0] == "after":
-            self.distributed_streamer.wait_for_builder()
-            self.prepin(pending[1], pending[2], device, True)
 
         if not self.is_distributed:
             # Passed on as asked. Whether a device destination lets the ring be handed over is the
@@ -961,21 +823,20 @@ class DistributedStreamer:
             )
             built_ring = True
         else:
-            if overlap:
-                self._plain_request = (
-                    file_stream_requests, credentials, device, owned, ring_buffers,
-                    host_memory_limit(memory_limit, self.params.max_chunk),
-                )
+            self._plain_request = (
+                file_stream_requests, credentials, device, owned, ring_buffers,
+                host_memory_limit(memory_limit, self.params.max_chunk),
+            )
             try:
                 self.distributed_streamer.stream_files(file_stream_requests, credentials, device,
                                                        self.params, owned=owned,
                                                        ring_buffers=ring_buffers,
                                                        memory_limit=memory_limit,
-                                                       overlap=overlap)
+                                                       overlap=True)
             except Exception as error:
-                # Under the overlap the inner stream never takes the group, so its failure is never the
-                # build's; a build that failed as well is chained to it.
-                builder = self.distributed_streamer.builder if overlap else None
+                # The inner stream never takes the group, so its failure is never the build's; a
+                # build that failed as well is chained to it.
+                builder = self.distributed_streamer.builder
                 failure = builder.failure() if builder is not None else None
                 if failure is None:
                     raise
@@ -1227,7 +1088,7 @@ class _distributedStreamer:
     # which is the safe answer: it is what a stream falls back to, and what any path that never
     # sized a ring to send from gets.
     predicted: Optional[List[List[List[SlotRange]]]] = None
-    # The group being built on a thread of its own (RUNAI_STREAMER_OVERLAP_GROUP=1), until taken.
+    # The group being built on a thread of its own, until taken.
     builder: Optional[_GroupBuilder] = None
     # The params get_chunks joins the group with, once it has handed over this rank's first slots.
     _join_params: Optional[_distributedStreamerParams] = None
@@ -1938,7 +1799,7 @@ class _distributedStreamer:
         early: Deque[Filled] = deque()
 
         try:
-            # RUNAI_STREAMER_OVERLAP_GROUP=1: this rank's own slots are handed over while the group is
+            # Overlap: this rank's own slots are handed over while the group is
             # still being built, because the peers receive each one in its turn. Each is then copied
             # out of the ring while the build runs and `copies` allows, so the ring reads on; one that
             # is not copied stays in the ring and ends the loop.
@@ -2487,7 +2348,7 @@ _GROUP_STATE = ("distribution_group", "group_job", "distribution_backend", "grou
 
 class _GroupBuilder:
     """Builds the distribution group, and a device-backed group's communicator, on a thread of its
-    own (RUNAI_STREAMER_OVERLAP_GROUP=1).
+    own.
 
     ITS OWN _distributedStreamer, so the thread shares no instance state with the main thread: the
     main thread takes the group with adopt(), or gives it up with abandon(). While it builds, the
@@ -2495,35 +2356,19 @@ class _GroupBuilder:
     may use the discovery group only where this thread does not: the free memory agreement runs for
     device-backed groups, and only a gloo group casts a cache vote."""
 
-    def __init__(self, params: _distributedStreamerParams, device: torch.device,
-                 before: Optional[Callable[[], Any]] = None) -> None:
+    def __init__(self, params: _distributedStreamerParams, device: torch.device) -> None:
         self._streamer = _distributedStreamer(None)
         self._params = params
         self._device = device
-        self._before = before
         self._lock = threading.Lock()
         self._finished = False
         self._abandoned = False
         self._error: Optional[BaseException] = None
-        # Set once `before` returns. abandon() waits for it: `before` may be using the library
-        # handle that the context's exit ends.
-        self._waited = threading.Event()
         self._thread = threading.Thread(target=self._run, name="runai-streamer-group", daemon=True)
         self._thread.start()
 
     def _run(self) -> None:
         try:
-            started = timer()
-            try:
-                if self._before is not None:
-                    self._before()
-            except Exception:
-                logger.debug("[RunAI Streamer][Distributed] the wait before the group build failed",
-                             exc_info=True)
-            finally:
-                self._waited.set()
-            waited = timer() - started
-
             started = timer()
             # A new thread starts on device 0, whatever device the load is for.
             set_device = getattr(getattr(torch, self._device.type, None), "set_device", None)
@@ -2536,7 +2381,7 @@ class _GroupBuilder:
                 dist.all_reduce(warm, group=group)
                 warm.item()
             logger.debug(f"[RunAI Streamer][Distributed] built the distribution group ahead in "
-                         f"{(timer() - started) * 1000:.1f} ms, after waiting {waited * 1000:.1f} ms")
+                         f"{(timer() - started) * 1000:.1f} ms")
         except BaseException as error:
             self._error = error
         with self._lock:
@@ -2566,7 +2411,6 @@ class _GroupBuilder:
     def abandon(self) -> None:
         """Gives the group up without waiting for the build, which retires it when it ends. The next
         load waits for a build that is still running (_wait_for_abandoned_builds)."""
-        self._waited.wait()
         with self._lock:
             if not self._finished:
                 self._abandoned = True

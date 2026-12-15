@@ -9,7 +9,6 @@ runai_cc_auto_library(
     name = "mock",
     deps = [
         "//posix_io/io_engine",
-        "//utils/event_fd",
         "//utils/logging",
     ],
     testonly = True,

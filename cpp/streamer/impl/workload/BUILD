@@ -9,7 +9,6 @@ runai_cc_auto_library(
         "//utils/logging",
         "//common/response_code",
         "//streamer/impl/batch",
-        "//streamer/impl/config/config",
     ],
 )
 

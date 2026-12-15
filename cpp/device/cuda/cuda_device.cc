@@ -57,11 +57,7 @@ int populate_write(void * start, size_t length)
 
 PinnedMode pinned_mode()
 {
-    // The same test as Config::prepin, which this layer cannot reach.
-    const bool prepin = utils::getenv<std::string>("RUNAI_STREAMER_PREPIN", std::string()) == "1";
-
-    const std::string mode = utils::getenv<std::string>("RUNAI_STREAMER_PINNED_MEMORY_MODE",
-                                                        std::string(prepin ? "prefault" : "allocate"));
+    const std::string mode = utils::getenv<std::string>("RUNAI_STREAMER_PINNED_MEMORY_MODE", std::string("allocate"));
     if (mode == "register")
     {
         return PinnedMode::Register;

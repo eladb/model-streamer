@@ -18,7 +18,7 @@ namespace runai::llm::streamer::device::cuda
 {
 
 // How a pinned staging buffer is obtained. Selected by RUNAI_STREAMER_PINNED_MEMORY_MODE, which
-// defaults to Prefault with RUNAI_STREAMER_PREPIN=1 and to Allocate otherwise.
+// defaults to Allocate.
 //
 // Allocate and Register both exist because which one is faster is unsettled: an allocation pins in
 // one driver call, while a registration must fault in every page first but leaves the buffer on

@@ -11,7 +11,6 @@ runai_cc_auto_library(
         "//posix_io/alignment",
         "//posix_io/io_engine",
         "//common/response_code",
-        "//utils/event_fd",
         "//utils/logging",
         "//third_party:aio",
     ],

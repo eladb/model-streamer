@@ -1,10 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""RUNAI_STREAMER_OVERLAP_GROUP=1: the distribution group is built on a thread of its own from the
+"""Overlap group build: the distribution group is built on a thread of its own from the
 start of the load, each rank hands over its first slots without waiting for it, and only the exchange
-between the ranks waits for the group. RUNAI_STREAMER_PREPIN_ORDER places the prefill against that
-build.
+between the ranks waits for the group.
 
 dist_test_distributed_streamer runs the same paths over a real gloo job."""
 
@@ -19,47 +18,18 @@ import torch
 from runai_model_streamer.distributed_streamer import distributed_streamer as module
 from runai_model_streamer.distributed_streamer.distribution_source import Filled, SlotRange
 from runai_model_streamer.distributed_streamer.distributed_streamer import (
-    PREPIN_WAIT_SECONDS,
     DistributedStreamer,
     GroupLost,
     _GroupBuilder,
     _distributedStreamer,
     _distributedStreamerParams,
     dist_device_bytes_required,
-    overlap_group_enabled,
-    prepin_order,
 )
 from runai_model_streamer.file_streamer.requests_iterator import FileChunks
 
-OVERLAP = "RUNAI_STREAMER_OVERLAP_GROUP"
-ORDER = "RUNAI_STREAMER_PREPIN_ORDER"
 MIN_BYTESIZE_ENV = "RUNAI_STREAMER_DIST_BUFFER_MIN_BYTESIZE"
 # set_is_distributed runs here without a request, which leaves the metadata height at one row.
 EMPTY_REQUEST_ROWS = 1
-
-
-class TestTheFlag(unittest.TestCase):
-    def test_only_1_turns_it_on(self):
-        for value, expected in ((None, False), ("1", True), ("0", False), ("true", False), ("", False)):
-            with self.subTest(value=value):
-                environment = {} if value is None else {OVERLAP: value}
-                with patch.dict(os.environ, environment, clear=True):
-                    self.assertEqual(overlap_group_enabled(), expected)
-
-
-class TestThePrepinOrder(unittest.TestCase):
-    def test_before_unless_set_to_another_order(self):
-        for value, expected in ((None, "before"), ("before", "before"), ("with", "with"),
-                                ("after", "after")):
-            with self.subTest(value=value):
-                environment = {} if value is None else {ORDER: value}
-                with patch.dict(os.environ, environment, clear=True):
-                    self.assertEqual(prepin_order(), expected)
-
-    @patch.dict(os.environ, {ORDER: "first"}, clear=True)
-    def test_anything_else_is_before_with_a_warning(self):
-        with self.assertLogs(module.logger, level="WARNING"):
-            self.assertEqual(prepin_order(), "before")
 
 
 class TestDistributionMembers(unittest.TestCase):
@@ -387,13 +357,12 @@ class TestTheGroupBuilder(unittest.TestCase):
                 patch.object(module.dist, "all_reduce", side_effect=all_reduce or self.all_reduce):
             yield
 
-    def test_it_builds_on_a_thread_of_its_own_after_the_wait_then_builds_the_communicator(self):
+    def test_it_builds_on_a_thread_of_its_own_then_builds_the_communicator(self):
         target = _distributedStreamer(MagicMock())
         with self.patched():
-            builder = _GroupBuilder(builder_params("nccl"), torch.device("cpu"),
-                                    before=lambda: self.events.append("before"))
+            builder = _GroupBuilder(builder_params("nccl"), torch.device("cpu"))
             builder.adopt(target)
-        self.assertEqual(self.events, ["before", "create_group", ("all_reduce", self.group)])
+        self.assertEqual(self.events, ["create_group", ("all_reduce", self.group)])
         self.assertIsNot(self.threads[0], threading.current_thread())
         self.assertIs(target.distribution_group, self.group)
         self.assertEqual(target.group_job, "job")
@@ -404,15 +373,6 @@ class TestTheGroupBuilder(unittest.TestCase):
         with self.patched():
             _GroupBuilder(builder_params("gloo"), torch.device("cpu")).adopt(target)
         self.assertEqual(self.events, ["create_group"])
-
-    def test_a_failed_wait_does_not_stop_the_build(self):
-        def failing():
-            raise RuntimeError("the library went away")
-
-        target = _distributedStreamer(MagicMock())
-        with self.patched():
-            _GroupBuilder(builder_params("gloo"), torch.device("cpu"), before=failing).adopt(target)
-        self.assertIs(target.distribution_group, self.group)
 
     def test_adopt_hands_over_the_group_and_raises_what_the_build_raised(self):
         target = _distributedStreamer(MagicMock())
@@ -457,28 +417,6 @@ class TestTheGroupBuilder(unittest.TestCase):
             builder.abandon()
         release.assert_called_once_with(poisoned=True)
         self.assertEqual(module._abandoned_builds, [], "nothing is left to wait for")
-
-    def test_abandon_returns_only_once_the_wait_has(self):
-        """The wait asks the library, whose handle the context's exit ends right after."""
-        waiting = threading.Event()
-        release = threading.Event()
-
-        def before():
-            waiting.set()
-            release.wait(10)
-            self.events.append("waited")
-
-        with self.patched():
-            builder = _GroupBuilder(builder_params("gloo"), torch.device("cpu"), before=before)
-            waiting.wait(10)
-            abandoning = threading.Thread(target=lambda: (builder.abandon(), self.events.append("abandoned")))
-            abandoning.start()
-            abandoning.join(0.2)
-            self.assertTrue(abandoning.is_alive())
-            release.set()
-            abandoning.join(10)
-            builder.wait()
-        self.assertLess(self.events.index("waited"), self.events.index("abandoned"))
 
 
 class TestTheExitTakesTheBuild(unittest.TestCase):
@@ -564,7 +502,6 @@ class TestTheNextLoadWaitsForAnAbandonedBuild(unittest.TestCase):
         self.assertEqual(self.events, ["the abandoned build created its group",
                                        "the next load discovered its ranks"])
 
-    @patch.dict(os.environ, {OVERLAP: "1"})
     def test_the_next_build_starts_once_the_abandoned_one_has_ended(self):
         streamer = DistributedStreamer()
         streamer.distribution_backend_for = MagicMock(return_value="gloo")
@@ -590,16 +527,11 @@ class TestTheNextLoadWaitsForAnAbandonedBuild(unittest.TestCase):
 
 class TestStartGroup(unittest.TestCase):
     def setUp(self):
-        environment = patch.dict(os.environ, {OVERLAP: "1"})
-        environment.start()
-        self.addCleanup(environment.stop)
-
         self.streamer = DistributedStreamer()
         self.streamer.params.set_layout = MagicMock()
         self.streamer.params.my_global_rank = 3
         self.streamer.params.groups_by_ranks = [[2, 3]]
         self.streamer.distribution_backend_for = MagicMock(return_value="nccl")
-        self.streamer.file_streamer.prepin_wait = MagicMock(return_value=True)
 
         for name, value in (("_GroupBuilder", MagicMock(name="builder")),
                             ("resolve_device", MagicMock(return_value="cuda:3"))):
@@ -612,38 +544,28 @@ class TestStartGroup(unittest.TestCase):
         self.streamer.start_group("cuda")
 
         module._GroupBuilder.assert_called_once()
-        params, device, before = module._GroupBuilder.call_args.args
+        params, device = module._GroupBuilder.call_args.args
         self.assertIsNot(params, self.streamer.params)
         self.assertEqual((params.distribution_backend, params.my_global_rank, params.groups_by_ranks),
                          ("nccl", 3, [[2, 3]]))
         self.assertEqual(device, "cuda:3")
-        self.assertIsNone(before)
         self.streamer.params.set_layout.assert_called_once_with(True)
 
-    def test_neither_the_build_nor_a_prefill_resets_what_the_request_set(self):
+    def test_the_build_does_not_reset_what_the_request_set(self):
         """stream_files sets the request's sizes first; the staging buffers are cut from them."""
         del self.streamer.params.set_layout
         self.streamer.params.max_chunk, self.streamer.params.metadata_rows = 512, 9
         with patch.object(module._distributedStreamerParams, "find_local_ranks",
-                          return_value=(2, 3, [[2, 3]])), \
-                patch.dict(os.environ, {"RUNAI_STREAMER_PREPIN": "1"}):
+                          return_value=(2, 3, [[2, 3]])):
             self.streamer.start_group("cuda")
-            self.streamer.prepin(["/m"], 10, "cuda", True)
         module._GroupBuilder.assert_called_once()
         self.assertEqual((self.streamer.params.max_chunk, self.streamer.params.metadata_rows), (512, 9))
 
-    def test_the_build_waits_for_the_pins_prepare_started(self):
-        self.streamer._pins_before_group = True
-        self.streamer.start_group("cuda")
-        before = module._GroupBuilder.call_args.args[2]
-        before()
-        self.streamer.file_streamer.prepin_wait.assert_called_once_with(PREPIN_WAIT_SECONDS)
-
-    def test_nothing_is_built_without_the_flag(self):
-        with patch.dict(os.environ, {OVERLAP: "0"}):
+    def test_nothing_is_built_when_dist_is_disabled(self):
+        del self.streamer.distribution_backend_for
+        with patch.dict(os.environ, {"RUNAI_STREAMER_DIST": "0"}):
             self.streamer.start_group("cuda")
         module._GroupBuilder.assert_not_called()
-        self.streamer.params.set_layout.assert_not_called()
 
     def test_nothing_is_built_where_the_load_would_stream_plainly(self):
         self.streamer.distribution_backend_for.return_value = None
@@ -662,49 +584,11 @@ class TestStartGroup(unittest.TestCase):
 
 
 class TestPrepare(unittest.TestCase):
-    PATHS = ["/model/a.safetensors"]
-
-    def setUp(self):
-        environment = patch.dict(os.environ, {"RUNAI_STREAMER_PREPIN": "1"})
-        environment.start()
-        self.addCleanup(environment.stop)
-        os.environ.pop(ORDER, None)
-        self.streamer = DistributedStreamer()
-        self.streamer.prepin = MagicMock(return_value=True)
-        self.streamer.start_group = MagicMock()
-
-    def test_before_pins_now_and_has_the_group_wait_for_the_pins(self):
-        self.streamer.prepare("cuda", (self.PATHS, 100))
-        self.streamer.prepin.assert_called_once_with(self.PATHS, 100, "cuda", True)
-        self.assertTrue(self.streamer._pins_before_group)
-        self.assertIsNone(self.streamer._prepin_pending)
-        self.streamer.start_group.assert_called_once_with("cuda")
-
-    def test_a_prefill_the_library_refused_holds_nothing_up(self):
-        self.streamer.prepin.return_value = False
-        self.streamer.prepare("cuda", (self.PATHS, 100))
-        self.assertFalse(self.streamer._pins_before_group)
-
-    def test_with_and_after_leave_the_prefill_for_the_stream(self):
-        for order in ("with", "after"):
-            with self.subTest(order=order), patch.dict(os.environ, {ORDER: order}):
-                self.streamer.prepare("cuda", (self.PATHS, 100))
-                self.streamer.prepin.assert_not_called()
-                self.assertEqual(self.streamer._prepin_pending, (order, self.PATHS, 100))
-                self.assertFalse(self.streamer._pins_before_group)
-
-    def test_no_prefill_still_starts_the_group(self):
-        self.streamer._prepin_pending = ("with", self.PATHS, 1)
-        self.streamer.prepare("cuda", None)
-        self.streamer.prepin.assert_not_called()
-        self.assertIsNone(self.streamer._prepin_pending, "a pending prefill of an earlier load")
-        self.streamer.start_group.assert_called_once_with("cuda")
-
-    def test_with_prepin_off_nothing_is_pinned(self):
-        with patch.dict(os.environ, {"RUNAI_STREAMER_PREPIN": "0"}):
-            self.streamer.prepare("cuda", (self.PATHS, 100))
-        self.streamer.prepin.assert_not_called()
-        self.assertIsNone(self.streamer._prepin_pending)
+    def test_prepare_starts_the_group(self):
+        streamer = DistributedStreamer()
+        streamer.start_group = MagicMock()
+        streamer.prepare("cuda")
+        streamer.start_group.assert_called_once_with("cuda")
 
 
 class TestTheOuterStream(unittest.TestCase):
@@ -737,8 +621,7 @@ class TestTheOuterStream(unittest.TestCase):
     def names(events):
         return [name for name, _, _ in events.mock_calls]
 
-    @patch.dict(os.environ, {OVERLAP: "1"})
-    def test_the_flag_starts_the_build_and_leaves_the_group_to_it(self):
+    def test_overlap_starts_the_build_and_leaves_the_group_to_it(self):
         streamer, events = self.streamer()
         streamer.stream_files([], None, "cpu", True)
         self.assertEqual(self.names(events), ["start_group", "decide", "distributed_read"])
@@ -746,11 +629,27 @@ class TestTheOuterStream(unittest.TestCase):
         self.assertTrue(events.distributed_read.call_args.kwargs["overlap"])
         self.assertEqual(streamer._plain_request, ([], None, "cpu", True, None, None))
 
-    @patch.dict(os.environ, {OVERLAP: "1"})
     def test_a_node_that_fell_back_reads_plainly_and_creates_no_group(self):
         streamer, events = self.streamer(distributes=False)
         streamer.stream_files([], None, "cpu", True)
         self.assertEqual(self.names(events), ["start_group", "decide", "plain_read"])
+
+    def test_dist_0_takes_the_non_distributed_path_with_no_group_builder(self):
+        streamer = DistributedStreamer()
+        streamer.params.set_params = MagicMock()
+        streamer.params.set_layout = MagicMock()
+        streamer.params.max_chunk = 0
+        streamer.file_streamer = MagicMock()
+        streamer.file_streamer.requests_iterator = None
+        streamer.distributed_streamer.stream_files = MagicMock()
+        with patch.dict(os.environ, {"RUNAI_STREAMER_DIST": "0"}), \
+                patch.object(module, "_GroupBuilder") as builder:
+            streamer.stream_files([], None, "cpu", True)
+        self.assertFalse(streamer.is_distributed)
+        builder.assert_not_called()
+        self.assertIsNone(streamer.distributed_streamer.builder)
+        streamer.file_streamer.stream_files.assert_called_once()
+        streamer.distributed_streamer.stream_files.assert_not_called()
 
     @staticmethod
     def building(streamer, failure=None):
@@ -758,7 +657,6 @@ class TestTheOuterStream(unittest.TestCase):
         streamer.distributed_streamer.builder = MagicMock(name="builder")
         streamer.distributed_streamer.builder.failure.return_value = failure
 
-    @patch.dict(os.environ, {OVERLAP: "1"})
     def test_a_failure_of_the_reads_is_raised_even_where_distribution_is_lost(self):
         """The build can lose distribution for the job while the reads fail for a reason of their own."""
         streamer, events = self.streamer()
@@ -772,7 +670,6 @@ class TestTheOuterStream(unittest.TestCase):
         events.abandon_builder.assert_not_called()
         events.release_group.assert_not_called()
 
-    @patch.dict(os.environ, {OVERLAP: "1"})
     def test_a_build_that_failed_as_well_is_chained_to_the_failure_of_the_reads(self):
         streamer, events = self.streamer()
         build_failure = RuntimeError("the group could not be created")
@@ -784,7 +681,6 @@ class TestTheOuterStream(unittest.TestCase):
         self.assertIs(raised.exception.__cause__, build_failure)
         events.plain_read.assert_not_called()
 
-    @patch.dict(os.environ, {OVERLAP: "1"})
     def test_a_failure_with_a_cause_of_its_own_keeps_it_and_the_failed_build_is_logged(self):
         streamer, events = self.streamer()
         self.building(streamer, RuntimeError("the group could not be created"))
@@ -800,7 +696,6 @@ class TestTheOuterStream(unittest.TestCase):
         self.assertIn("the group could not be created", "\n".join(logs.output))
         events.plain_read.assert_not_called()
 
-    @patch.dict(os.environ, {OVERLAP: "1"})
     def test_any_other_failure_after_dispatch_is_raised(self):
         streamer, events = self.streamer()
         events.distributed_read.side_effect = RuntimeError("the slot sizes differ")
@@ -808,44 +703,6 @@ class TestTheOuterStream(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 streamer.stream_files([], None, "cpu", True)
         events.plain_read.assert_not_called()
-
-    @patch.dict(os.environ, {}, clear=True)
-    def test_without_the_flag_the_group_waits_for_the_pins_and_a_failure_is_raised(self):
-        streamer, events = self.streamer()
-        events.distributed_read.side_effect = RuntimeError("broadcast timed out")
-        with patch.object(module, "_distribution_is_lost", return_value=True):
-            with self.assertRaises(RuntimeError):
-                streamer.stream_files([], None, "cpu", True)
-        self.assertEqual(self.names(events),
-                         ["start_group", "wait_for_pins", "decide", "create_group", "distributed_read"])
-        events.decide.assert_called_once_with(False)
-        events.plain_read.assert_not_called()
-        self.assertIsNone(streamer._plain_request)
-
-    @patch.dict(os.environ, {}, clear=True)
-    def test_a_prefill_left_with_the_stream_runs_first(self):
-        streamer, events = self.streamer()
-        streamer._prepin_pending = ("with", ["/m"], 10)
-        streamer.stream_files([], None, "cuda:0", True)
-        self.assertEqual(self.names(events)[0], "prepin")
-        events.prepin.assert_called_once_with(["/m"], 10, "cuda:0", True)
-
-    @patch.dict(os.environ, {OVERLAP: "1"})
-    def test_a_prefill_left_for_after_runs_once_the_group_is_built(self):
-        streamer, events = self.streamer()
-        streamer._prepin_pending = ("after", ["/m"], 10)
-        streamer.stream_files([], None, "cuda:0", True)
-        self.assertEqual(self.names(events),
-                         ["start_group", "decide", "wait_for_builder", "prepin", "distributed_read"])
-
-    @patch.dict(os.environ, {}, clear=True)
-    def test_the_header_reads_leave_the_prefill_alone(self):
-        streamer, events = self.streamer(distributes=False)
-        streamer._prepin_pending = ("after", ["/m"], 10)
-        streamer.stream_files([], None, "cpu", False)
-        events.prepin.assert_not_called()
-        events.start_group.assert_not_called()
-        self.assertEqual(streamer._prepin_pending, ("after", ["/m"], 10))
 
 
 class FakeSource:
@@ -1194,38 +1051,26 @@ class TestAFailedJoinSettlesTheReadAheadFirst(unittest.TestCase):
 
 
 class TestHowManySlotsAreCopied(unittest.TestCase):
-    """RUNAI_STREAMER_OVERLAP_HOLD, less the slot that stays in the ring, as far as the device ring
+    """DEFAULT_OVERLAP_HOLD, less the slot that stays in the ring, as far as the device ring
     budget has room beside the ring and its receive buffers."""
 
     GIB = 1024 ** 3
     RING = module.AgreedRing(buffer_size=2 * GIB, num_buffers=4, receive_buffers=2)
 
-    def copies(self, free, hold=None, ring=RING):
-        env = {} if hold is None else {"RUNAI_STREAMER_OVERLAP_HOLD": hold}
-        with patch.dict(os.environ, env), \
-                patch.object(module, "device_ring_budget", side_effect=lambda free, files: free):
-            if hold is None:
-                os.environ.pop("RUNAI_STREAMER_OVERLAP_HOLD", None)
+    def copies(self, free, ring=RING):
+        with patch.object(module, "device_ring_budget", side_effect=lambda free, files: free):
             return module.overlap_copies(free, [], ring)
 
     def test_the_default_hold_of_4_copies_3_where_there_is_room(self):
         self.assertEqual(self.copies(100 * self.GIB), 3)
 
-    def test_a_hold_of_1_copies_nothing(self):
-        self.assertEqual(self.copies(100 * self.GIB, hold="1"), 0)
-
     def test_the_budget_lowers_it(self):
-        self.assertEqual(self.copies(14 * self.GIB, hold="8"), 1)
-        self.assertEqual(self.copies(12 * self.GIB, hold="8"), 0)
+        self.assertEqual(self.copies(14 * self.GIB), 1)
+        self.assertEqual(self.copies(12 * self.GIB), 0)
 
     def test_nothing_without_a_figure_or_a_ring(self):
         self.assertEqual(self.copies(None), 0)
         self.assertEqual(self.copies(100 * self.GIB, ring=None), 0)
-
-    def test_a_value_that_is_not_a_positive_integer_is_the_default(self):
-        for value in ("0", "-2", "two"):
-            with self.assertLogs(module.logger, level="WARNING"):
-                self.assertEqual(self.copies(100 * self.GIB, hold=value), 3)
 
 
 class TestALostGroupFallsBackWithoutHandingOverTwice(unittest.TestCase):

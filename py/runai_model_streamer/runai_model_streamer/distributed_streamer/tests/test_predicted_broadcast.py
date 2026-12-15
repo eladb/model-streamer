@@ -167,7 +167,7 @@ class ASenderWithSeveralTurns(Harness):
 
 
 class ASenderThatHandedItsFirstSlotOver(Harness):
-    """RUNAI_STREAMER_OVERLAP_GROUP=1: get_chunks handed this rank's first slot to the caller before
+    """Overlap: get_chunks handed this rank's first slot to the caller before
     the group existed, and still holds it. It is sent in its turn and not handed over again."""
 
     @staticmethod
@@ -210,7 +210,7 @@ class ASenderThatHandedItsFirstSlotOver(Harness):
 
 
 class ASenderThatCopiedSlotsOutBeforeTheGroup(Harness):
-    """RUNAI_STREAMER_OVERLAP_GROUP=1 with the build still running: get_chunks handed several of this
+    """Overlap with the build still running: get_chunks handed several of this
     rank's slots over, copying each out of the ring, or all but the last. Each is sent in its own
     turn, oldest first, and none reaches the caller again. Only a ring slot goes back to the source."""
 

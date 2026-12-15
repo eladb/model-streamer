@@ -488,7 +488,6 @@ TEST(Backend, Is_The_Same_Instance_Every_Time)
 TEST(PinnedMode, Read_From_The_Environment)
 {
     const std::string variable = "RUNAI_STREAMER_PINNED_MEMORY_MODE";
-    utils::temp::UnsetEnv no_prepin(std::string("RUNAI_STREAMER_PREPIN"));
 
     {
         utils::temp::UnsetEnv unset(variable);
@@ -509,26 +508,6 @@ TEST(PinnedMode, Read_From_The_Environment)
     // An unreadable value must not silently change how memory is obtained.
     {
         utils::temp::Env env(variable, "nonsense");
-        EXPECT_EQ(pinned_mode(), PinnedMode::Allocate);
-    }
-}
-
-// RUNAI_STREAMER_PREPIN=1 changes the default only, and any other value leaves it as it was.
-TEST(PinnedMode, Prepin_Makes_Prefault_The_Default)
-{
-    const std::string variable = "RUNAI_STREAMER_PINNED_MEMORY_MODE";
-    const std::string prepin = "RUNAI_STREAMER_PREPIN";
-    utils::temp::UnsetEnv unset(variable);
-
-    {
-        utils::temp::Env on(prepin, "1");
-        EXPECT_EQ(pinned_mode(), PinnedMode::Prefault);
-
-        utils::temp::Env chosen(variable, "allocate");
-        EXPECT_EQ(pinned_mode(), PinnedMode::Allocate);
-    }
-    {
-        utils::temp::Env off(prepin, "0");
         EXPECT_EQ(pinned_mode(), PinnedMode::Allocate);
     }
 }
