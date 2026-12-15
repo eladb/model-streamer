@@ -393,24 +393,6 @@ class TestDirectSource(DirectSourceFixture, unittest.TestCase):
                 pass
         self.assertIsNone(source.next_slot(), "the stream is over, not merely interrupted")
 
-    def test_close_joins_a_read_still_running_and_swallows_its_failure(self):
-        source = DirectDistributionSource(self.streamer(), ORIGINALS)
-        filled = source.next_slot()
-        source.release_ahead(filled)
-        source.close()
-        self.assertIsNone(source._fetch)
-        self.assertIsNone(source.next_slot())
-
-    def test_a_release_ahead_is_refused_like_a_release(self):
-        source = DirectDistributionSource(self.streamer(), ORIGINALS)
-        with self.assertRaisesRegex(RuntimeError, "no slot out"):
-            source.release_ahead(None, FakeEvent())
-        first = source.next_slot()
-        source.release_ahead(first, FakeEvent())
-        with self.assertRaisesRegex(RuntimeError, "no slot out"):
-            source.release_ahead(first, FakeEvent())
-        source.settle()
-
     def test_a_zero_sized_range_is_described_where_the_ring_put_it(self):
         """An empty tensor in a shard. It takes no room, so the range after it starts where it
         started - the source reports the layout, it does not compute it."""

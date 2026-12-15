@@ -74,8 +74,6 @@ from runai_model_streamer.s3_utils.s3_utils import (
     S3Credentials,
 )
 
-from timeit import default_timer as timer
-
 import logging
 import humanize
 
@@ -517,16 +515,11 @@ class DistributedStreamer:
         back while another distributes: creating a group is the only collective that needs every rank
         of the job, and everything after it runs inside the group. Every rank must call this, whatever
         its own free memory is."""
-        logger.debug("[RunAI Streamer][Distributed] creating the distribution group")
-        started = timer()
         group = self.distributed_streamer.create_group(self.params)
-        logger.debug(f"[RunAI Streamer][Distributed] created the distribution group in "
-                     f"{(timer() - started) * 1000:.1f} ms")
 
         # A RANK THAT CANNOT MEASURE STILL REDUCES, with -1. Raising here instead would leave its
         # peers in the all_reduce below until the group timeout, and they would wait for a reading
         # that is never coming. Free memory is never negative, so nothing else produces this value.
-        started = timer()
         try:
             mine = self.get_device_free_memory(device)
         except Exception as error:
@@ -534,9 +527,6 @@ class DistributedStreamer:
                 "[RunAI Streamer][Distributed] Warning: could not read the free memory on %s: %s",
                 device, error)
             mine = -1
-        logger.debug(f"[RunAI Streamer][Distributed] read the free memory on {device} in "
-                     f"{(timer() - started) * 1000:.1f} ms")
-        started = timer()
 
         # This is the first collective on the group, so it creates the NCCL communicator, and the
         # reading above does not yet show that memory - about 634 MiB on a B200. The memory comes
@@ -552,8 +542,6 @@ class DistributedStreamer:
         free_memory = torch.tensor([mine], dtype=torch.int64, device=device)
         dist.all_reduce(free_memory, op=dist.ReduceOp.MIN, group=group)
         smallest = int(free_memory.item())
-        logger.debug(f"[RunAI Streamer][Distributed] agreed the smallest free memory, the group's "
-                     f"first collective, in {(timer() - started) * 1000:.1f} ms")
 
         # TOGETHER, and not as a fallback. A device torch cannot read is a device the caller cannot
         # load on either, so there is nothing to fall back to - and every rank raises here, at the
@@ -578,7 +566,6 @@ class DistributedStreamer:
         if discovery is None:
             raise RuntimeError("there is no discovery group to agree the free memory over")
 
-        started = timer()
         try:
             mine = self.get_device_free_memory(device)
         except Exception as error:
@@ -596,8 +583,6 @@ class DistributedStreamer:
             _lose_distribution()
             raise
         smallest = min(int(readings[rank].item()) for rank in self.params.distribution_members())
-        logger.debug(f"[RunAI Streamer][Distributed] agreed the smallest free memory over the "
-                     f"discovery group in {(timer() - started) * 1000:.1f} ms")
 
         if smallest < 0:
             raise RuntimeError(
@@ -793,7 +778,6 @@ class DistributedStreamer:
         # the job (_lose_distribution, which is what the check below recognizes); this load still
         # has a working plain path, and vLLM loads once per worker, so raising here would kill the
         # worker over a stream that never needed its peers.
-        started = timer()
         try:
             self.params.set_params(file_stream_requests, discover_ranks or is_distributed)
         except Exception:
@@ -803,16 +787,11 @@ class DistributedStreamer:
                 "[RunAI Streamer][Distributed] Warning: local rank discovery failed - "
                 "fallback to non distributed streaming", exc_info=True)
             self.params.set_rank_without_discovery()
-        logger.debug(f"[RunAI Streamer][Distributed] set the stream parameters in "
-                     f"{(timer() - started) * 1000:.1f} ms")
 
         # check if distributed streaming can be used
         if is_distributed:
             self.start_group(device)
-        started = timer()
         self.set_is_distributed(is_distributed, device, defer_group=True)
-        logger.debug(f"[RunAI Streamer][Distributed] chose {'distributed' if self.is_distributed else 'plain'} "
-                     f"streaming in {(timer() - started) * 1000:.1f} ms")
 
         if not self.is_distributed:
             # Passed on as asked. Whether a device destination lets the ring be handed over is the
@@ -1340,10 +1319,6 @@ class _distributedStreamer:
         if builder is not None:
             builder.abandon()
 
-    def wait_for_builder(self) -> None:
-        if self.builder is not None:
-            self.builder.wait()
-
     def create_group(self, params: _distributedStreamerParams) -> dist.ProcessGroup:
         """The distribution group, created on first use. A gloo group is kept for the job; a
         device-backed one lives for this stream and is destroyed at release. Creating a group needs
@@ -1633,7 +1608,6 @@ class _distributedStreamer:
         joins a read still running on another thread, and is called before the streamer is drained
         on a failure."""
         try:
-            started = timer()
             builder, self.builder = self.builder, None
             if builder is not None:
                 builder.adopt(self)
@@ -1647,12 +1621,7 @@ class _distributedStreamer:
                     f"the distribution group placed this rank at {self.rank} of {self.group_size}, "
                     f"but its share was cut for rank {planned[1]} of {planned[0]}"
                 )
-            logger.debug(f"[RunAI Streamer][Distributed] {'took the group built ahead' if builder else 'created the group'} "
-                         f"after dispatching the reads in {(timer() - started) * 1000:.1f} ms")
-            started = timer()
             self.check_the_group_agreed()
-            logger.debug(f"[RunAI Streamer][Distributed] agreed the slot size, the group's first "
-                         f"collective, in {(timer() - started) * 1000:.1f} ms")
         except BaseException:
             # The ring must not be refilled or replaced while the reads dispatched into it are still
             # landing, so they are waited out before this stream is abandoned.
@@ -2369,7 +2338,6 @@ class _GroupBuilder:
 
     def _run(self) -> None:
         try:
-            started = timer()
             # A new thread starts on device 0, whatever device the load is for.
             set_device = getattr(getattr(torch, self._device.type, None), "set_device", None)
             if self._device.type != "cpu" and set_device is not None:
@@ -2380,8 +2348,6 @@ class _GroupBuilder:
                 warm = torch.zeros(1, dtype=torch.int64, device=self._device)
                 dist.all_reduce(warm, group=group)
                 warm.item()
-            logger.debug(f"[RunAI Streamer][Distributed] built the distribution group ahead in "
-                         f"{(timer() - started) * 1000:.1f} ms")
         except BaseException as error:
             self._error = error
         with self._lock:

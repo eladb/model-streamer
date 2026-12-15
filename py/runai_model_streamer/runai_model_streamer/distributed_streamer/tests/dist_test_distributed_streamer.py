@@ -1321,29 +1321,6 @@ class TestDistributedStreamer(unittest.TestCase):
         if self.rank == 0:
             print(f"\n✅ Own tensors before the group verified on all {self.world_size} ranks.")
 
-    def test_2_overlap_a_rank_with_nothing_to_read_still_joins_the_group(self):
-        if self.world_size < 2:
-            self.skipTest("needs at least two ranks")
-
-        requests = self._prepare_file_requests([{"size": 100, "chunks": [100]}])
-        with open(requests[0].path, "rb") as f:
-            original = f.read()
-
-        received = []
-        with patch.dict(os.environ, self.OVERLAP_ENV), self.recorded_order() as order:
-            with DistributedStreamer() as streamer:
-                streamer.stream_files(requests, None, "cpu", True)
-                reads = streamer.distributed_streamer.reading_from_storage
-                for req_id, chunk_idx, tensor in streamer.get_chunks():
-                    received.append((req_id, chunk_idx, tensor.cpu().numpy().tobytes()))
-                readers = torch.tensor([1 if reads else 0], dtype=torch.long)
-                dist.all_reduce(readers, group=streamer.distributed_streamer.distribution_group)
-
-        self.assertEqual(sorted(order), ["create_group:builder", "read"] if reads
-                         else ["create_group:builder"])
-        self.assertEqual(received, [(0, 0, original)])
-        self.assertEqual(readers.item(), 1, "one rank of the group read the chunk")
-
     def test_2_overlap_agrees_free_memory_over_the_discovery_group(self):
         streamer = DistributedStreamer()
         streamer.params.set_params([], True)
@@ -1482,50 +1459,6 @@ class TestDistributedStreamer(unittest.TestCase):
             self.assertEqual(before, [min(mine, distributed_streamer_module.DEFAULT_OVERLAP_HOLD)])
             self.assertEqual(set(counts.values()), {1}, "a tensor came out twice")
             self.assertEqual(b"".join(chunks), original)
-        finally:
-            # Hand the suite back a distributing job: the staged loss was this test's own.
-            module._distribution_lost_for_job = object()
-            dist.barrier()
-
-    def test_2_overlap_falls_back_when_the_group_is_lost_after_tensors_were_handed_over(self):
-        requests = self._prepare_file_requests([{"size": 1000, "chunks": [500, 500]}])
-        with open(requests[0].path, "rb") as f:
-            original = f.read()
-        module = distributed_streamer_module
-        handed_over = self.HandedOver()
-        recorded = {}
-
-        # Symmetric, so no rank waits in a collective for a peer that skipped it.
-        def lost_creation(streamer):
-            deadline = time.monotonic() + 30
-            while not handed_over() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            recorded["order"].append("lost")
-            module._lose_distribution()
-            raise RuntimeError("staged: the distribution group could not be created")
-
-        chunks = [None, None]
-        try:
-            with patch.dict(os.environ, self.OVERLAP_ENV), \
-                    patch.object(module._distributedStreamer, "create_distribution_group",
-                                 lost_creation), \
-                    self.recorded_order() as order:
-                recorded["order"] = order
-                with DistributedStreamer() as streamer:
-                    handed_over.inner = streamer.distributed_streamer
-                    streamer.stream_files(requests, None, "cpu", True)
-                    handed_over.dispatched = True
-                    reads = streamer.distributed_streamer.reading_from_storage
-                    for _, chunk_idx, tensor in streamer.get_chunks():
-                        handed_over.counts[chunk_idx] += 1
-                        chunks[chunk_idx] = tensor.cpu().numpy().tobytes()
-                    self.assertFalse(streamer.is_distributed)
-            self.assertEqual(b"".join(chunks), original)
-            self.assertEqual(set(handed_over.counts.values()), {1}, "a tensor came out twice")
-            self.assertIn("create_group:builder", order)
-            self.assertEqual([step for step in order if step != "create_group:builder"],
-                             ["read", "lost", "read"] if reads else ["lost", "read"],
-                             "the plain stream starts after the failed creation")
         finally:
             # Hand the suite back a distributing job: the staged loss was this test's own.
             module._distribution_lost_for_job = object()

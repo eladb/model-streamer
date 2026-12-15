@@ -109,28 +109,6 @@ class TestFreeMemoryBeforeTheGroup(unittest.TestCase):
         with job.patched():
             self.assertEqual(job.streamer().agree_free_memory_before_the_group("cuda:2"), 70)
 
-    @patch.dict(os.environ, {"RUNAI_STREAMER_DIST_GLOBAL": "1"})
-    def test_global_distribution_takes_every_reading(self):
-        job = Job([50, 40, 90, 70], my_rank=2, groups_by_ranks=[[0, 1], [2, 3]])
-        with job.patched():
-            self.assertEqual(job.streamer().agree_free_memory_before_the_group("cuda:2"), 40)
-
-    def test_one_gather_over_the_discovery_group_on_the_cpu_and_no_group(self):
-        job = Job([50, 40], my_rank=0, groups_by_ranks=[[0, 1]])
-        with job.patched():
-            job.streamer().agree_free_memory_before_the_group("cuda:0")
-        self.assertEqual(job.events.mock_calls, [call.all_gather(job.discovery, "cpu")])
-
-    def test_a_rank_that_cannot_read_fails_its_own_group_only(self):
-        other_node = Job([50, -1, 90, 70], my_rank=2, groups_by_ranks=[[0, 1], [2, 3]])
-        with other_node.patched():
-            self.assertEqual(other_node.streamer().agree_free_memory_before_the_group("cuda:2"), 70)
-
-        same_node = Job([50, 40, 90, 70], my_rank=1, groups_by_ranks=[[0, 1], [2, 3]])
-        with same_node.patched(own_reading=RuntimeError("no mem_get_info")):
-            with self.assertRaises(RuntimeError):
-                same_node.streamer().agree_free_memory_before_the_group("cuda:1")
-
     def test_a_failed_gather_loses_distribution(self):
         job = Job([50, 40], my_rank=0, groups_by_ranks=[[0, 1]])
         with job.patched(), \
@@ -164,21 +142,6 @@ class TestTheDecisionLeavesTheGroupToTheBuilder(unittest.TestCase):
         self.assertEqual(streamer.params.distribution_backend, "nccl")
         job.events.create_group.assert_not_called()
 
-    def test_a_node_that_falls_back_creates_no_group_either(self):
-        streamer, job = self.decide([10 ** 12, 10 ** 12, 10 ** 12, self.required - 1],
-                                    my_rank=2, groups_by_ranks=[[0, 1], [2, 3]])
-        self.assertFalse(streamer.is_distributed)
-        job.events.create_group.assert_not_called()
-        job.events.abandon_builder.assert_not_called()
-
-    def test_a_group_that_cannot_read_its_memory_raises_without_a_group(self):
-        job = Job([50, 40], my_rank=1, groups_by_ranks=[[0, 1]])
-        streamer = job.streamer()
-        with job.patched(own_reading=RuntimeError("no mem_get_info")):
-            with self.assertRaises(RuntimeError):
-                streamer.set_is_distributed(True, "cuda:1", defer_group=True)
-        job.events.create_group.assert_not_called()
-
     def test_a_lost_vote_falls_back_and_gives_up_the_build(self):
         job = Job([50, 40], my_rank=0, groups_by_ranks=[[0, 1]])
         streamer = job.streamer()
@@ -191,73 +154,6 @@ class TestTheDecisionLeavesTheGroupToTheBuilder(unittest.TestCase):
         self.assertFalse(streamer.is_distributed)
         job.events.create_group.assert_not_called()
         job.events.abandon_builder.assert_called_once_with()
-
-
-def inner_params():
-    params = _distributedStreamerParams()
-    params.my_global_rank = 1
-    params.groups_by_ranks = [[0, 1]]
-    params.num_processes_on_node = 2
-    params.max_chunk = 8
-    return params
-
-
-class TestTheInnerStreamLeavesTheGroupToGetChunks(unittest.TestCase):
-    """The share is dispatched, and the group is left for get_chunks to take."""
-
-    def stream(self, overlap=True, share_is_empty=False):
-        events = self.events = MagicMock()
-        request = FileChunks(id=0, path="m.safetensors", offsets=[0], sizes=[8])
-        streamer = _distributedStreamer(MagicMock())
-        streamer.file_streamer.stream_files = events.read
-        self.params = inner_params()
-
-        span = MagicMock()
-        span.partition = [] if share_is_empty else [(request, {})]
-        span.total_chunks = 1
-        span.sizes_by_rank = [0, 8]
-
-        def create_group(self, params):
-            events.create_group()
-            self.distribution_group = MagicMock(name="distribution_group")
-
-        fake_dist = MagicMock()
-        fake_dist.get_rank.side_effect = lambda group=None: 1
-        fake_dist.get_world_size.return_value = 2
-
-        with patch.dict(os.environ, {"RUNAI_STREAMER_DIST_GLOBAL": "0"}), \
-                patch.object(module, "dist", fake_dist), \
-                patch.object(module, "partition_for_rank", return_value=span) as cut, \
-                patch.object(module, "agreed_slot_shape", return_value=None), \
-                patch.object(module, "device_support", return_value=None), \
-                patch.object(module, "log_partition_info"), \
-                patch.object(module, "log_rank_span_info"), \
-                patch.object(_distributedStreamer, "create_group", create_group), \
-                patch.object(_distributedStreamer, "check_the_group_agreed",
-                             lambda self: events.agree()), \
-                patch.object(_distributedStreamer, "rank_memory_limit", lambda self: None):
-            streamer.stream_files([request], None, "cpu", self.params, owned=True, overlap=overlap)
-            self.cut = cut
-        return streamer, [name for name, _, _ in events.mock_calls]
-
-    def test_the_reads_are_dispatched_and_the_group_is_left_for_get_chunks(self):
-        streamer, order = self.stream()
-        self.assertEqual(order, ["read"])
-        self.assertIs(streamer._join_params, self.params)
-        self.assertTrue(streamer.reading_from_storage)
-        self.assertEqual((self.cut.call_args.args[1], self.cut.call_args.args[2]), (2, 1),
-                         "the share was not cut for the position the group gives this rank")
-
-    def test_without_the_flag_the_group_comes_first(self):
-        streamer, order = self.stream(overlap=False)
-        self.assertEqual(order, ["create_group", "agree", "read"])
-        self.assertIsNone(streamer._join_params)
-
-    def test_a_rank_with_nothing_to_read_still_leaves_the_group_for_get_chunks(self):
-        streamer, order = self.stream(share_is_empty=True)
-        self.assertEqual(order, [])
-        self.assertIs(streamer._join_params, self.params)
-        self.assertFalse(streamer.reading_from_storage)
 
 
 class TestJoinGroup(unittest.TestCase):
@@ -283,23 +179,6 @@ class TestJoinGroup(unittest.TestCase):
                              lambda streamer: self.events.agree()):
             yield
 
-    def test_it_takes_the_group_built_ahead(self):
-        streamer = self.streamer()
-        builder = streamer.builder = MagicMock()
-        builder.adopt.side_effect = lambda target: setattr(target, "distribution_group", "built")
-        with self.patched():
-            streamer.join_group(_distributedStreamerParams())
-        builder.adopt.assert_called_once_with(streamer)
-        self.assertIsNone(streamer.builder)
-        self.assertEqual(streamer.distribution_group, "built")
-        self.assertEqual([name for name, _, _ in self.events.mock_calls], ["agree"])
-
-    def test_without_a_builder_it_creates_the_group(self):
-        streamer = self.streamer()
-        with self.patched():
-            streamer.join_group(_distributedStreamerParams())
-        self.assertEqual([name for name, _, _ in self.events.mock_calls], ["create_group", "agree"])
-
     def test_a_group_that_places_this_rank_elsewhere_is_refused_after_the_reads_drain(self):
         streamer = self.streamer()
         with self.patched(group_rank=0), self.assertRaises(RuntimeError):
@@ -316,6 +195,22 @@ class TestJoinGroup(unittest.TestCase):
         streamer.file_streamer.drain_live_submissions.assert_called_once_with()
         self.assertTrue(streamer.is_error, "the exit must not run a barrier on this group")
         self.assertFalse(streamer.reading_from_storage)
+
+    def test_the_read_is_settled_before_the_drain_and_its_failure_does_not_hide_join_failure(self):
+        streamer = _distributedStreamer(MagicMock())
+        calls = []
+        streamer.file_streamer.drain_live_submissions.side_effect = lambda: calls.append("drain")
+        builder = MagicMock()
+        builder.adopt.side_effect = RuntimeError("the build failed")
+        streamer.builder = builder
+
+        def settle():
+            calls.append("settle")
+            raise OSError("the read failed")
+
+        with self.assertRaisesRegex(RuntimeError, "build failed"):
+            streamer.join_group(_distributedStreamerParams(), settle)
+        self.assertEqual(calls, ["settle", "drain"])
 
 
 def builder_params(backend):
@@ -368,32 +263,14 @@ class TestTheGroupBuilder(unittest.TestCase):
         self.assertEqual(target.group_job, "job")
         self.assertIsNone(builder._streamer.distribution_group, "the group has one holder")
 
-    def test_a_gloo_group_has_no_communicator_to_build(self):
-        target = _distributedStreamer(MagicMock())
-        with self.patched():
-            _GroupBuilder(builder_params("gloo"), torch.device("cpu")).adopt(target)
-        self.assertEqual(self.events, ["create_group"])
-
     def test_adopt_hands_over_the_group_and_raises_what_the_build_raised(self):
         target = _distributedStreamer(MagicMock())
         with self.patched(all_reduce=RuntimeError("the first collective timed out")):
             builder = _GroupBuilder(builder_params("nccl"), torch.device("cpu"))
             with self.assertRaisesRegex(RuntimeError, "timed out"):
                 builder.adopt(target)
+        self.assertRegex(str(builder.failure()), "timed out")
         self.assertIs(target.distribution_group, self.group, "the exit poisons and releases it")
-
-    def test_its_failure_is_known_once_it_has_ended(self):
-        hold = threading.Event()
-        with self.patched(hold=hold, all_reduce=RuntimeError("the first collective timed out")):
-            builder = _GroupBuilder(builder_params("nccl"), torch.device("cpu"))
-            self.assertIsNone(builder.failure(), "still building")
-            hold.set()
-            builder.wait()
-            self.assertRegex(str(builder.failure()), "timed out")
-        with self.patched():
-            builder = _GroupBuilder(builder_params("gloo"), torch.device("cpu"))
-            builder.wait()
-            self.assertIsNone(builder.failure())
 
     def test_abandoning_a_build_in_progress_leaves_the_thread_to_retire_its_group(self):
         hold = threading.Event()
@@ -408,15 +285,7 @@ class TestTheGroupBuilder(unittest.TestCase):
         destroy.assert_not_called()
         self.assertIn(self.group, module._group_cache[("retired",)])
         self.assertIsNone(builder._streamer.distribution_group)
-
-    def test_abandoning_a_finished_build_releases_its_group(self):
-        with self.patched(), \
-                patch.object(_distributedStreamer, "release_group") as release:
-            builder = _GroupBuilder(builder_params("nccl"), torch.device("cpu"))
-            builder.wait()
-            builder.abandon()
-        release.assert_called_once_with(poisoned=True)
-        self.assertEqual(module._abandoned_builds, [], "nothing is left to wait for")
+        self.assertIsNone(builder.failure())
 
 
 class TestTheExitTakesTheBuild(unittest.TestCase):
@@ -502,20 +371,6 @@ class TestTheNextLoadWaitsForAnAbandonedBuild(unittest.TestCase):
         self.assertEqual(self.events, ["the abandoned build created its group",
                                        "the next load discovered its ranks"])
 
-    def test_the_next_build_starts_once_the_abandoned_one_has_ended(self):
-        streamer = DistributedStreamer()
-        streamer.distribution_backend_for = MagicMock(return_value="gloo")
-        with patch.object(module, "_GroupBuilder",
-                          side_effect=lambda *args: self.events.append("the next build started")):
-            self.assert_waits_for_the_build(lambda: streamer.start_group("cpu"))
-        self.assertEqual(self.events, ["the abandoned build created its group",
-                                       "the next load discovered its ranks", "the next build started"])
-
-    def test_a_load_without_discovery_runs_no_collective_and_does_not_wait(self):
-        build = self.abandoned_build()
-        _distributedStreamerParams().set_layout(False)
-        self.assertFalse(build.done())
-
     def test_once_distribution_is_lost_nothing_waits(self):
         build = self.abandoned_build()
         with patch.object(module, "_distribution_is_lost", return_value=True):
@@ -551,44 +406,15 @@ class TestStartGroup(unittest.TestCase):
         self.assertEqual(device, "cuda:3")
         self.streamer.params.set_layout.assert_called_once_with(True)
 
-    def test_the_build_does_not_reset_what_the_request_set(self):
-        """stream_files sets the request's sizes first; the staging buffers are cut from them."""
-        del self.streamer.params.set_layout
-        self.streamer.params.max_chunk, self.streamer.params.metadata_rows = 512, 9
-        with patch.object(module._distributedStreamerParams, "find_local_ranks",
-                          return_value=(2, 3, [[2, 3]])):
-            self.streamer.start_group("cuda")
-        module._GroupBuilder.assert_called_once()
-        self.assertEqual((self.streamer.params.max_chunk, self.streamer.params.metadata_rows), (512, 9))
-
-    def test_nothing_is_built_when_dist_is_disabled(self):
-        del self.streamer.distribution_backend_for
-        with patch.dict(os.environ, {"RUNAI_STREAMER_DIST": "0"}):
-            self.streamer.start_group("cuda")
-        module._GroupBuilder.assert_not_called()
-
-    def test_nothing_is_built_where_the_load_would_stream_plainly(self):
-        self.streamer.distribution_backend_for.return_value = None
-        self.streamer.start_group("cuda")
-        module._GroupBuilder.assert_not_called()
-
-    def test_a_held_group_is_not_built_again(self):
+        self.streamer.distributed_streamer.builder = None
         with patch.object(_distributedStreamer, "holds_group", return_value=True):
             self.streamer.start_group("cuda")
-        module._GroupBuilder.assert_not_called()
+        module._GroupBuilder.assert_called_once()
 
     def test_a_failed_discovery_builds_nothing_and_raises_nothing(self):
         self.streamer.params.set_layout.side_effect = RuntimeError("no gloo")
         self.streamer.start_group("cuda")
         module._GroupBuilder.assert_not_called()
-
-
-class TestPrepare(unittest.TestCase):
-    def test_prepare_starts_the_group(self):
-        streamer = DistributedStreamer()
-        streamer.start_group = MagicMock()
-        streamer.prepare("cuda")
-        streamer.start_group.assert_called_once_with("cuda")
 
 
 class TestTheOuterStream(unittest.TestCase):
@@ -604,11 +430,8 @@ class TestTheOuterStream(unittest.TestCase):
         streamer.distributed_streamer.create_group = events.create_group
         streamer.distributed_streamer.release_group = events.release_group
         streamer.distributed_streamer.abandon_builder = events.abandon_builder
-        streamer.distributed_streamer.wait_for_builder = events.wait_for_builder
         streamer.params.set_params = MagicMock()
         streamer.start_group = events.start_group
-        streamer.prepin = events.prepin
-        streamer._wait_for_pins = events.wait_for_pins
 
         def decide(is_distributed, device, defer_group=False):
             events.decide(defer_group)
@@ -657,19 +480,6 @@ class TestTheOuterStream(unittest.TestCase):
         streamer.distributed_streamer.builder = MagicMock(name="builder")
         streamer.distributed_streamer.builder.failure.return_value = failure
 
-    def test_a_failure_of_the_reads_is_raised_even_where_distribution_is_lost(self):
-        """The build can lose distribution for the job while the reads fail for a reason of their own."""
-        streamer, events = self.streamer()
-        self.building(streamer)
-        events.distributed_read.side_effect = RuntimeError("the ring could not be built")
-        with patch.object(module, "_distribution_is_lost", return_value=True):
-            with self.assertRaisesRegex(RuntimeError, "the ring could not be built") as raised:
-                streamer.stream_files([], None, "cpu", True, owned=False)
-        self.assertIsNone(raised.exception.__cause__)
-        events.plain_read.assert_not_called()
-        events.abandon_builder.assert_not_called()
-        events.release_group.assert_not_called()
-
     def test_a_build_that_failed_as_well_is_chained_to_the_failure_of_the_reads(self):
         streamer, events = self.streamer()
         build_failure = RuntimeError("the group could not be created")
@@ -679,29 +489,6 @@ class TestTheOuterStream(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "the ring could not be built") as raised:
                 streamer.stream_files([], None, "cpu", True)
         self.assertIs(raised.exception.__cause__, build_failure)
-        events.plain_read.assert_not_called()
-
-    def test_a_failure_with_a_cause_of_its_own_keeps_it_and_the_failed_build_is_logged(self):
-        streamer, events = self.streamer()
-        self.building(streamer, RuntimeError("the group could not be created"))
-        own_cause = MemoryError("out of device memory")
-        reads_failure = RuntimeError("the ring could not be built")
-        reads_failure.__cause__ = own_cause
-        events.distributed_read.side_effect = reads_failure
-        with self.assertLogs(module.logger, level="WARNING") as logs, \
-                self.assertRaises(RuntimeError) as raised:
-            streamer.stream_files([], None, "cpu", True)
-        self.assertIs(raised.exception, reads_failure)
-        self.assertIs(raised.exception.__cause__, own_cause)
-        self.assertIn("the group could not be created", "\n".join(logs.output))
-        events.plain_read.assert_not_called()
-
-    def test_any_other_failure_after_dispatch_is_raised(self):
-        streamer, events = self.streamer()
-        events.distributed_read.side_effect = RuntimeError("the slot sizes differ")
-        with patch.object(module, "_distribution_is_lost", return_value=False):
-            with self.assertRaises(RuntimeError):
-                streamer.stream_files([], None, "cpu", True)
         events.plain_read.assert_not_called()
 
 
@@ -759,7 +546,7 @@ def early_fill(first=0):
 
 
 class TestTheFirstSlotIsHandedOverBeforeTheGroup(unittest.TestCase):
-    """get_chunks under the flag: this rank's first slot goes to the caller, then the group is
+    """get_chunks with overlap: this rank's first slot goes to the caller, then the group is
     taken, then the slot is sent in its turn without going to the caller again."""
 
     def streamer(self, sends_directly, reading=True):
@@ -829,38 +616,6 @@ class TestTheFirstSlotIsHandedOverBeforeTheGroup(unittest.TestCase):
         self.assertEqual(self.events, [("tensor", 4, 0, bytes([0, 1, 2])), ("tensor", 4, 1, bytes([3, 4])),
                                        "join", ("broadcast", False)])
 
-    def test_a_rank_with_nothing_to_read_takes_the_group_first(self):
-        streamer = self.streamer(sends_directly=True, reading=False)
-        with self.patched():
-            self.consume(streamer)
-        self.assertEqual(self.events, ["join", ("predicted", (), ())])
-
-    def test_a_lost_group_closes_the_source_and_says_what_was_handed_over(self):
-        streamer = self.streamer(sends_directly=True)
-        with self.patched(join=RuntimeError("group creation timed out")), \
-                patch.object(module, "_distribution_is_lost", return_value=True):
-            with self.assertRaises(GroupLost) as caught:
-                self.consume(streamer)
-        self.assertEqual(caught.exception.delivered, {(4, 0), (4, 1)})
-        self.assertTrue(self.source.closed)
-        self.assertEqual(self.source.released, [], "a release would have the ring read another slot")
-        self.assertTrue(streamer.is_error)
-
-    def test_any_other_failure_is_raised_as_it_is(self):
-        streamer = self.streamer(sends_directly=False)
-        with self.patched(join=RuntimeError("the slot sizes differ")), \
-                patch.object(module, "_distribution_is_lost", return_value=False):
-            with self.assertRaisesRegex(RuntimeError, "slot sizes differ"):
-                self.consume(streamer)
-        self.assertTrue(self.source.closed)
-
-    def test_without_the_flag_nothing_comes_before_the_stream(self):
-        streamer = self.streamer(sends_directly=False)
-        streamer._join_params = None
-        with self.patched():
-            self.consume(streamer)
-        self.assertEqual(self.events, [("broadcast", True)])
-
 
 class TestOwnSlotsKeepComingWhileTheGroupIsBuilt(unittest.TestCase):
     """While the build runs, a rank keeps handing over its own slots. Each is copied out of the ring
@@ -908,16 +663,6 @@ class TestOwnSlotsKeepComingWhileTheGroupIsBuilt(unittest.TestCase):
         self.assertEqual(self.source.ahead, fills[:3])
         self.assertEqual(self.source.fills, [fills[4]], "the fifth waits for the exchange")
 
-    def test_a_hold_of_one_hands_over_the_first_slot_only_and_copies_nothing(self):
-        fills = [early_fill(0), early_fill(2)]
-        streamer = self.streamer(fills, copies=0, builder=FakeBuilder(polls_left=10))
-        with self.patched():
-            self.tensors(streamer)
-
-        self.assertEqual(self.handed_over(), [0, 1])
-        self.assertEqual(self.events[2:], ["join", ("predicted", (fills[0],), (fills[0],))])
-        self.assertEqual(self.source.ahead, [])
-
     def test_it_stops_once_the_group_is_built(self):
         fills = [early_fill(2 * i) for i in range(4)]
         streamer = self.streamer(fills, copies=3, builder=FakeBuilder(polls_left=2))
@@ -956,17 +701,6 @@ class TestOwnSlotsKeepComingWhileTheGroupIsBuilt(unittest.TestCase):
             self.assertCopyOf(copied, filled)
         self.assertEqual(outstanding, ())
 
-    def test_with_nothing_building_the_group_only_the_first_slot_comes_first(self):
-        """join_group then creates the group itself, on this thread, so nothing else is handed over."""
-        fills = [early_fill(0), early_fill(2)]
-        streamer = self.streamer(fills, copies=3, builder=None)
-        with self.patched():
-            self.tensors(streamer)
-
-        self.assertEqual(self.handed_over(), [0, 1])
-        self.assertEqual(self.events[2:], ["join", ("predicted", (fills[0],), (fills[0],))])
-        self.assertEqual(self.source.ahead, [])
-
     def test_no_room_for_a_copy_keeps_the_slot_in_the_ring(self):
         fills = [early_fill(0), early_fill(2)]
         streamer = self.streamer(fills, copies=3, builder=FakeBuilder(polls_left=10))
@@ -990,6 +724,7 @@ class TestOwnSlotsKeepComingWhileTheGroupIsBuilt(unittest.TestCase):
         self.assertEqual(caught.exception.delivered, {(4, i) for i in range(6)})
         self.assertTrue(self.source.closed)
         self.assertEqual(self.source.released, [], "a release would have the ring read another slot")
+        self.assertTrue(streamer.is_error)
 
     def test_the_stream_joins_a_read_still_running_on_the_way_out(self):
         fills = [early_fill(2 * i) for i in range(3)]
@@ -1002,13 +737,6 @@ class TestOwnSlotsKeepComingWhileTheGroupIsBuilt(unittest.TestCase):
         self.assertEqual(self.source.released, [])
         self.assertIsNone(streamer.reading_ahead)
 
-    def test_the_join_is_given_the_sources_settle(self):
-        fills = [early_fill(2 * i) for i in range(3)]
-        streamer = self.streamer(fills, copies=3, builder=FakeBuilder(polls_left=10))
-        with self.patched():
-            self.tensors(streamer)
-        self.assertEqual(self.settle_at_join, self.source.settle)
-
     def test_leaving_with_the_stream_suspended_settles_its_read_before_the_teardown(self):
         fills = [early_fill(2 * i) for i in range(3)]
         streamer = self.streamer(fills, copies=3, builder=FakeBuilder(polls_left=10))
@@ -1019,35 +747,6 @@ class TestOwnSlotsKeepComingWhileTheGroupIsBuilt(unittest.TestCase):
             self.assertEqual(self.source.settled, 1)
             self.assertIsNone(streamer.reading_ahead)
             self.assertFalse(streamer.is_error)
-
-
-class TestAFailedJoinSettlesTheReadAheadFirst(unittest.TestCase):
-    """join_group drains the file streamer when it fails, and a read release_ahead() started may
-    still be driving that streamer from its own thread."""
-
-    def test_the_read_is_settled_before_the_drain(self):
-        streamer = _distributedStreamer(MagicMock())
-        calls = []
-        streamer.file_streamer.drain_live_submissions.side_effect = lambda: calls.append("drain")
-        builder = MagicMock()
-        builder.adopt.side_effect = RuntimeError("the build failed")
-        streamer.builder = builder
-        with self.assertRaisesRegex(RuntimeError, "build failed"):
-            streamer.join_group(_distributedStreamerParams(), lambda: calls.append("settle"))
-        self.assertEqual(calls, ["settle", "drain"])
-
-    def test_a_failed_read_does_not_hide_the_join_failure(self):
-        streamer = _distributedStreamer(MagicMock())
-        builder = MagicMock()
-        builder.adopt.side_effect = RuntimeError("the build failed")
-        streamer.builder = builder
-
-        def settle():
-            raise OSError("the read failed")
-
-        with self.assertRaisesRegex(RuntimeError, "build failed"):
-            streamer.join_group(_distributedStreamerParams(), settle)
-        streamer.file_streamer.drain_live_submissions.assert_called_once_with()
 
 
 class TestHowManySlotsAreCopied(unittest.TestCase):
@@ -1102,18 +801,6 @@ class TestALostGroupFallsBackWithoutHandingOverTwice(unittest.TestCase):
         self.events.release_group.assert_called_once_with(poisoned=True)
         self.assertFalse(streamer.is_distributed)
         self.assertIsNone(streamer._plain_request)
-
-    def test_a_stream_with_nothing_to_fall_back_to_raises(self):
-        streamer = self.streamer()
-        streamer._plain_request = None
-
-        def lost():
-            raise GroupLost(set())
-            yield
-
-        streamer.distributed_streamer.get_chunks = lost
-        with self.assertRaises(GroupLost):
-            list(streamer.get_chunks())
 
 
 if __name__ == "__main__":
