@@ -339,9 +339,6 @@ class SafetensorsStreamer:
             self.file_streamer, paths, s3_credentials, discover_ranks=is_distributed,
             memory_limit=memory_limit,
         )
-        step = timer()
-        logger.debug(f"[RunAI Streamer] read the headers of {len(paths)} file(s) in "
-                     f"{(step - self.start_time) * 1000:.1f} ms")
 
         # Every kept name, WITH duplicates - only tensor_names carries the expectation of one
         # tensor per requested name, so this is never tracked for the unfiltered load.
@@ -384,7 +381,6 @@ class SafetensorsStreamer:
                 raise ValueError(
                     f"tensor_names requested tensors that appear in more than one file: {duplicates}"
                 )
-        logger.debug(f"[RunAI Streamer] built the read requests in {(timer() - step) * 1000:.1f} ms")
 
         self.file_streamer.stream_files(
             file_stream_requests,
