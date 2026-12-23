@@ -66,11 +66,14 @@ python3 benchmarks/bench.py /mnt/models/Qwen3-8B --tests streamer_cuda \
 | `--vllm` | off | Also time the same loads inside vLLM |
 | `--tests a,b` | chosen by the options above | Run exactly the named tests |
 | `--env K=V` | none | Set a variable for the measured processes (repeatable) |
+| `--clean-env` | off | Run measured processes with a clean environment, keeping only essentials and `--env` |
 | `--vllm-args JSON` | none | Extra vLLM engine options for the vLLM tests, for example `'{"trust_remote_code": true}'` |
 | `--ref-dir DIR` | downloaded | Local copy of an S3 model, used for validation |
 | `--scratch-dir DIR` | `bench_scratch` | Where an S3 model is downloaded to |
 | `--profile FILE` | `machine_profile.json` | Machine profile made by `calibrate.py` |
 | `--no-calibrate` | off | Never calibrate; the ceiling columns are then empty |
+| `--validate N\|all` | 20 | Tensors compared byte for byte per run, or `all` of them |
+| `--strict` | off | Also run the integrity checks below, and fail a run with any warning; bench.py then exits nonzero |
 | `--repeats N` | 3 | Runs per test |
 | `--out FILE` | `bench_results.json` | Results file; the Markdown report gets the same name with `.md` |
 | `--log-dir DIR` | none | Keep each run's output |
@@ -81,6 +84,37 @@ again), so drift in the machine or the storage affects all of them alike.
 When another process already holds memory on a GPU the tests load to, the
 benchmark warns before it starts and records it in the results, because the
 numbers are then not those of an idle machine.
+
+Every run of a single-process or distributed test validates `--validate`
+tensors byte for byte, and checks that every tensor reached the destination
+device. The vLLM tests do neither: their tensors stay inside vLLM.
+
+With `--strict`, runs also get these checks, which a default run skips so
+that it adds no waits or warnings. Every test, the vLLM tests included, gets
+these two:
+
+- Before the run, the GPUs it loads to must be idle: no memory in use and no
+  processes on them. After the run, it must leave nothing behind: no
+  processes in its session, no GPU memory or GPU processes, and no growth in
+  `/dev/shm` or locked memory. The benchmark gives the machine up to 15 s to
+  get back to that state. A clean run moves on at once.
+- No package other than the streamer under test may be a local build.
+- Neither `LD_PRELOAD` nor `PYTHONSTARTUP` may be set in the measured process's
+  environment (use `--clean-env` to strip inherited overrides).
+
+The single-process and distributed tests also get these two:
+
+- A cold load from local disk must read at least 98% of the model from the
+  disk (the device's `/sys/dev/block` counters).
+- For 1 s after the clock stops, the measured process must stay quiet: it
+  reads nothing from storage (its own `read_bytes` in `/proc/self/io`,
+  so other processes' I/O does not count), and the threads the load started
+  do no more work up to the end of validation. A thread that ends idle, as a
+  communicator's watchdog does, is not counted, and neither is PyTorch's
+  thread pool, which validation uses: it is started before the load.
+
+A failed check is a warning, and with `--strict` every warning fails its
+run.
 
 ## Tests
 
@@ -271,11 +305,16 @@ with `--env` and measure again, against the same machine profile:
 python3 benchmarks/bench.py s3://bucket/Qwen3-32B --env RUNAI_STREAMER_OBJ_CONCURRENCY=16
 ```
 
+On a file system, `RUNAI_STREAMER_FS_STRATEGY` chooses the reader, for example
+`--env RUNAI_STREAMER_FS_STRATEGY=io_uring_buffered`. The results file records
+the reader each test used under `fs_strategy`.
+
 | Setting | Use |
 |---|---|
 | `RUNAI_STREAMER_OBJ_CONCURRENCY` | Object storage. One unit is one client that targets 10 Gbit/s. Default 8. |
 | `RUNAI_STREAMER_FS_QUEUE_DEPTH` | File systems, including NFS. The number of reads in flight. Default 64. |
 | `RUNAI_STREAMER_FS_WORKERS_PER_MOUNT` | File systems that answer many requests at once, such as a scale-out filer or a striped local array. The number of reader threads per mount, for the whole node. Default 1. |
+| `RUNAI_STREAMER_FS_STRATEGY` | File systems only; object storage ignores it. An ordered list of readers, best first. The first one this host can serve is used. Put `io_uring_buffered` or `sync_buffered` first to read through the page cache. Default `io_uring_direct,libaio_direct,sync_buffered`. |
 | `RUNAI_STREAMER_MEMORY_LIMIT` | Loads into host memory, and containers with a memory limit. |
 
 See [Environment variables](../docs/src/env-vars.md) for all settings.
@@ -315,7 +354,7 @@ comes one entry per test:
   "gibps_max": 5.3,
   "cpu_s_per_gib": 0.21,
   "peak_rss_gib": 3.4,
-  "fs_strategy": ["io_uring"],
+  "fs_strategy": ["io_uring_direct"],
   "speedup": 3.61,
   "ceiling": {"name": "h2d_pinned", "gibps": 6.0, "pct": 86.8, "nearest": "h2d_pinned"},
   "runs": [
@@ -331,8 +370,15 @@ comes one entry per test:
 - `group` is the destination: `cpu`, `cuda` or `dist`. `speedup` is against the
   safetensors test of the same group, and is absent when that test did not run.
 - A run carries `errors` (wrong data) or `warnings` (for example a cache that
-  was not cold) only when it has some. A run that gave no result is
-  `{"failed": "..."}`.
+  was not cold) only when it has some, along with `warning_codes` (stable
+  machine-readable codes for those warnings). Each run also carries `checks`,
+  mapping each check that ran (`page_cache`, `validation`, and under `--strict`
+  also `env_hygiene`, `machine_idle_before`, `machine_clean_after`, `disk_read`,
+  `post_clock_quiet`, `local_builds`) to `"pass"`, `"fail"`, or `"skipped"`. A
+  run that gave no result is `{"failed": "..."}`.
+- `settings.env` records both `--env` overrides and any inherited
+  `RUNAI_STREAMER_*` variables that were in effect (omitted when `--clean-env`
+  strips them). `settings.clean_env` is `true` when `--clean-env` was passed.
 - A distributed run adds `rank_s` (each rank's time) and `peak_gpu_gib`.
   Its `cpu_s` is summed over the ranks and `peak_rss_gib` is the largest
   rank's.

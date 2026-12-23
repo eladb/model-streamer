@@ -22,7 +22,7 @@ import json
 import os
 import sys
 
-from benchmark import DEFAULT_PROFILE, LOADERS, SCRATCH, TESTS
+from benchmark import DEFAULT_PROFILE, LOADERS, SCRATCH, TESTS, VALIDATE
 
 
 def check_installed():
@@ -58,6 +58,8 @@ def main():
     ap.add_argument("--tests", default="", help=f"comma list of: {', '.join(TESTS)}")
     ap.add_argument("--env", action="append", default=[], metavar="K=V",
                     help="set for every measured process (repeatable)")
+    ap.add_argument("--clean-env", action="store_true",
+                    help="run measured processes with a clean environment, keeping only essentials and --env")
     ap.add_argument("--vllm-args", default="", metavar="JSON",
                     help='extra vLLM engine options for the vLLM tests, e.g. \'{"trust_remote_code": true}\'')
     ap.add_argument("--ref-dir", help="local copy of an s3:// model, for tensor names and validation "
@@ -67,6 +69,11 @@ def main():
                                       "made by calibrating first when it is missing)")
     ap.add_argument("--no-calibrate", action="store_true",
                     help="never calibrate; without a profile the ceiling columns are empty")
+    ap.add_argument("--validate", default=str(VALIDATE), metavar="N|all",
+                    help=f"tensors compared byte for byte with safetensors per run, or all (default: {VALIDATE})")
+    ap.add_argument("--strict", action="store_true",
+                    help="also check the machine and the load's integrity around each run (see the README), "
+                         "and fail a run with any warning: wrong-looking runs give a nonzero exit, not a footnote")
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--out", default="bench_results.json")
     ap.add_argument("--log-dir", help="keep each run's stdout/stderr here")
@@ -77,6 +84,8 @@ def main():
     a.model_dir = a.model or a.model_dir
     if not a.model_dir:
         ap.error("MODEL is required")
+    if a.validate != "all" and not a.validate.isdigit():
+        ap.error("--validate must be a number of tensors, or all")
     if a.nproc is not None and a.nproc < 1:
         ap.error("--nproc must be at least 1")
     a.loaders = list(LOADERS) if a.loaders == "all" else [x for x in a.loaders.split(",") if x]
